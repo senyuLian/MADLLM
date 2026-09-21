@@ -1,8 +1,14 @@
 import torch.nn as nn
 
 class UserObsEncoder(nn.Module):
-    def __init__(self, n_obs=24, n_action=15, embed_dim=128):
+    def __init__(self, n_obs=24, n_action=16, embed_dim=128):
         super().__init__()
+        expected_n_obs = 6 + n_action + 2
+        if n_obs != expected_n_obs:
+            raise ValueError(
+                f'n_obs must equal 6 scalar features + {n_action} action features + '
+                f'2 bandwidth features ({expected_n_obs}), got {n_obs}'
+            )
         self.n_obs = n_obs
         self.n_action = n_action
         self.embed_dim = embed_dim
@@ -20,6 +26,11 @@ class UserObsEncoder(nn.Module):
 
     def forward(self, user_obs):
         # user_obs.shape: (batch_size, max_user_num, n_obs)
+        if user_obs.ndim != 3 or user_obs.shape[-1] != self.n_obs:
+            raise ValueError(
+                f'user_obs must have shape (batch, sequence, {self.n_obs}), '
+                f'got {tuple(user_obs.shape)}'
+            )
         batch_size, seq_len = user_obs.shape[0], user_obs.shape[1]
         user_obs = user_obs.reshape(batch_size * seq_len, self.n_obs) #（1，24）
 

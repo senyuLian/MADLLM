@@ -1,18 +1,13 @@
+"""Unified Hugging Face model/tokenizer loading for MADLLM backends.
+
+The registry originated from OpenPrompt, but policy training does not require
+OpenPrompt tokenizer wrappers.
 """
-This file is rewritten based on openprompt.plms.__init__.py with a small modifications
-on model class initialization.
-We write this file just to avoid direct coding on openprompt source codes.
-"""
-#清华开源框架openprompt 进行填空预测promptLearning
 
 import math
-from typing import List, Optional
+import logging
+from typing import Any, List, Optional
 from collections import namedtuple
-from yacs.config import CfgNode
-from openprompt.plms.mlm import MLMTokenizerWrapper
-from openprompt.plms.lm import LMTokenizerWrapper
-from openprompt.plms.seq2seq import T5LMTokenizerWrapper, T5TokenizerWrapper
-from openprompt.utils.logging import logger
 from transformers.modeling_utils import PreTrainedModel
 from transformers.tokenization_utils import PreTrainedTokenizer
 from transformers import BertConfig, BertTokenizer, BertLMHeadModel,\
@@ -24,7 +19,7 @@ from transformers import BertConfig, BertTokenizer, BertLMHeadModel,\
                          OPTConfig, \
                          ElectraConfig, ElectraForMaskedLM, ElectraTokenizer, \
                          GPTJConfig, GPTJForCausalLM, \
-                         LlamaConfig, LlamaTokenizer, LlamaModel, LlamaTokenizerFast, \
+                         LlamaConfig, LlamaTokenizer, LlamaTokenizerFast, \
                          MistralConfig
 
 from plm_special.models.gpt2 import GPT2Model
@@ -33,6 +28,7 @@ from plm_special.models.mistral import MistralModel
 from plm_special.models.opt import OPTModel
 from plm_special.models.t5 import T5Model
 
+logger = logging.getLogger(__name__)
                         
 ModelClass = namedtuple("ModelClass", ('config', 'tokenizer', 'model','wrapper'))
 
@@ -41,73 +37,73 @@ _MODEL_CLASSES = {
         'config': BertConfig,
         'tokenizer': BertTokenizer,
         'model':BertLMHeadModel,
-        'wrapper': LMTokenizerWrapper,
+        'wrapper': None,
     }),
     'roberta': ModelClass(**{
         'config': RobertaConfig,
         'tokenizer': RobertaTokenizer,
         'model': RobertaForCausalLM,
-        'wrapper': LMTokenizerWrapper
+        'wrapper': None
     }),
     'albert': ModelClass(**{
         'config': AlbertConfig,
         'tokenizer': AlbertTokenizer,
         'model': AlbertForMaskedLM,
-        'wrapper': MLMTokenizerWrapper
+        'wrapper': None
     }),
     'gpt': ModelClass(**{
         'config': OpenAIGPTConfig,
         'tokenizer': OpenAIGPTTokenizer,
         'model': OpenAIGPTLMHeadModel,
-        'wrapper': LMTokenizerWrapper
+        'wrapper': None
     }),
     'gpt2': ModelClass(**{
         'config': GPT2Config,
         'tokenizer': GPT2Tokenizer,
         'model': GPT2Model,
-        'wrapper': LMTokenizerWrapper
+        'wrapper': None
     }),
     't5':ModelClass(**{
         'config': T5Config,
         'tokenizer': T5Tokenizer,
         'model': T5ForConditionalGeneration,
-        'wrapper': T5TokenizerWrapper
+        'wrapper': None
     }),
     't5-lm':ModelClass(**{
         'config': T5Config,
         'tokenizer': T5Tokenizer,
         'model': T5Model,
-        'wrapper': T5LMTokenizerWrapper,
+        'wrapper': None,
     }),
     'opt': ModelClass(**{
         'config': OPTConfig,
         'tokenizer': GPT2Tokenizer,
         'model': OPTModel,
-        'wrapper': LMTokenizerWrapper,
+        'wrapper': None,
     }),
     'electra': ModelClass(**{
         'config': ElectraConfig,
         'tokenizer': ElectraTokenizer,
         'model': ElectraForMaskedLM,
-        'wrapper': MLMTokenizerWrapper,
+        'wrapper': None,
     }),
     "gptj": ModelClass(**{
         "config": GPTJConfig, 
         "tokenizer": GPT2Tokenizer, 
         "model": GPTJForCausalLM,
-        "wrapper": LMTokenizerWrapper
+        "wrapper": None
     }),
     "llama": ModelClass(**{
         "config": LlamaConfig,
         "tokenizer": LlamaTokenizer,
         "model": LlamaModel,
-        "wrapper": LMTokenizerWrapper
+        "wrapper": None
     }),
     "mistral": ModelClass(**{
         "config": MistralConfig,
         "tokenizer": LlamaTokenizerFast,
         "model": MistralModel,
-        "wrapper": LMTokenizerWrapper
+        "wrapper": None
     }),
 }
 
@@ -143,7 +139,8 @@ def load_plm(model_name, model_path, specials_to_add = None, **kwargs):
     It will load the model, tokenizer, and config simulatenously.
 
     Args:
-        config (:obj:`CfgNode`): The global config from the CfgNode.
+        model_name: Registry key such as ``gpt2`` or ``llama``.
+        model_path: Local Hugging Face model directory.
 
     Returns:
         :obj:`PreTrainedModel`: The pretrained model.
@@ -184,7 +181,7 @@ def load_plm(model_name, model_path, specials_to_add = None, **kwargs):
     return model, tokenizer, model_config, wrapper
 
 
-def load_plm_from_config(config: CfgNode):
+def load_plm_from_config(config: Any):
     r"""A plm loader using a global config.
     It will load the model, tokenizer, and config simulatenously.
 

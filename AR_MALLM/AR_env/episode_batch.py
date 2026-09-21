@@ -3,10 +3,10 @@ import torch as th
 from AR_env.assist_func import one_hot
 
 class Episode_Batch(dict):
-    def __init__(self):
+    def __init__(self, config=None):
         dict.__init__(self)
         self.index = 0
-        config = self.load_config()
+        config = config if config is not None else self.load_config()
         self.batch_size = config['RL_config']['batch_size']
         self.max_seq_length = config['RL_config']['max_seq_length'] + 1
         self.config = config
@@ -44,26 +44,25 @@ class Episode_Batch(dict):
     #     else:
     #         self[key][0][t] = value
     def update_batch(self, key, value, t):
-        # 确保value是张量
-        if not isinstance(value, th.Tensor):
-            value = th.tensor(value, dtype=torch.float32)
+        if key not in self:
+            raise KeyError(f'unknown episode field: {key}')
+        if not 0 <= t < self.max_seq_length:
+            raise IndexError(f'timestep {t} is outside [0, {self.max_seq_length})')
 
-        # 获取正确的形状配置
-        n_agents = self.config['env_config']['n_agent']
+        target = self[key][0, t]
+        value = th.as_tensor(value, dtype=target.dtype, device=target.device)
+        if value.numel() != target.numel():
+            raise ValueError(
+                f'{key} at timestep {t} expects shape {tuple(target.shape)}, '
+                f'got {tuple(value.shape)}'
+            )
+        target.copy_(value.reshape_as(target))
 
-        # 确保value有正确的形状
-        if value.dim() == 1:
-            # 如果是一维，重塑为 [n_agents, 1]
-            value = value.view(n_agents, 1)
-        elif value.dim() == 2:
-            # 如果是二维，确保第二维是1
-            if value.size(1) != 1:
-                value = value.view(-1, 1)
-
-        # 存储数据
-        if t >= len(self.data[key]):
-            # 扩展数据列表
-            self.data[key].extend([None] * (t - len(self.data[key]) + 1))
-        self.data[key][t] = value
+        if key == 'actions':
+            actions = value.reshape(self.config['env_config']['n_agent'], 1)
+            self['actions_onehot'][0, t].copy_(
+                one_hot(self.config['agent_config']['n_action'], actions)
+            )
+            self['filled'][0, t] = 1
 
     # def train_preprocess(self):

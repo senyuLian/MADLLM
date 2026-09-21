@@ -1,8 +1,12 @@
 # write / read config file with json module
 import json
+from pathlib import Path
 
 
-def init_config_file():
+CONFIG_DIR = Path(__file__).resolve().parent
+
+
+def init_config_file(filename=None):
     config = dict()
 
     # configuration for env
@@ -115,15 +119,21 @@ def init_config_file():
     config['Ex_config']['res_path'] = './res/' + str(config['Ex_config']['version_id']) + '/'
     config['Ex_config']['fig_path'] = './figs/' + str(config['Ex_config']['version_id']) + '/'
 
-    with open('config.json', 'w') as f:
+    config_path = Path(filename) if filename is not None else CONFIG_DIR / 'config.json'
+    with config_path.open('w', encoding='utf-8') as f:
         json.dump(config, f)
 
 
 # read config content from specified json file
 def get_config(filename):
-    f = open(filename + '.json')
-    ob = json.load(f)
-    return ob
+    config_path = Path(filename)
+    if config_path.suffix.lower() != '.json':
+        config_path = config_path.with_suffix('.json')
+    if not config_path.is_absolute() and not config_path.exists():
+        config_path = CONFIG_DIR / config_path.name
+    with config_path.open(encoding='utf-8') as file:
+        return json.load(file)
 
 
-init_config_file()
+if __name__ == '__main__':
+    init_config_file()

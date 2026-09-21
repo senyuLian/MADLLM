@@ -3,7 +3,6 @@ import json
 from AR_env_rl import Env
 from User import update_time
 from episode_batch import Episode_Batch
-from agents_controller import BasicMAC
 import numpy as np
 from User import ObT
 import torch as th
@@ -21,12 +20,12 @@ class EpisodeRunner:
         self.current_episode_data = []  # 临时存储当前episode的数据
         self.current_episode = 0  # 当前episode编号
 
-    def setup(self, mac: BasicMAC):
+    def setup(self, mac):
         self.mac = mac
 
     def reset(self):
         self.t_ep = 0
-        self.batch = Episode_Batch()
+        self.batch = Episode_Batch(config=self.config)
         self.env = Env(self.config)
 
         # 清空当前episode数据
@@ -67,6 +66,14 @@ class EpisodeRunner:
                 self.batch.update_batch('avail_actions', avail_actions, self.t_ep)
                 actions = self.mac.select_actions(self.batch, t_ep=self.t_ep, t_env=self.t_env, test_mode=test_mode)
 
+                # New users execute the configured bootstrap action. Apply it
+                # before collecting the transition so the stored action is the
+                # action that actually reached the environment.
+                for user_id in list(self.env.newest_arrive_user):
+                    actions[0][user_id] = self.config['AR_env_config']['init_actions'][user_id]
+                    if (self.env.sys_time - update_time) in self.env.stage_time:
+                        self.env.newest_arrive_user.remove(user_id)
+
                 ############################
                 # 收集数据 - 在动作选择后
                 obs_numpy = obs.numpy() if hasattr(obs, 'numpy') else obs
@@ -90,10 +97,6 @@ class EpisodeRunner:
                 
                 ##################
 
-                for user_id in self.env.newest_arrive_user:
-                    actions[0][user_id] = self.config['AR_env_config']['init_actions'][user_id]
-                    if (self.env.sys_time - update_time) in self.env.stage_time:
-                        self.env.newest_arrive_user.remove(user_id)
                 self.batch.update_batch('actions', actions, self.t_ep)
                 for user in self.env.Users:
                     if user.stop_flag is False and user.active_flag is True:
@@ -194,6 +197,7 @@ class EpisodeRunner:
         # 定期保存数据
         if self.current_episode % 1 == 0:
             self.save_training_data(f'training_data_ep{self.current_episode}.json')
+        self.current_episode += 1
         #############
 
 

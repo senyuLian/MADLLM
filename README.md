@@ -1,493 +1,298 @@
-# MADLLM: Multi-Agent Decision Large Language Model
+# MADLLM
 
+[![Python 3.10–3.11](https://img.shields.io/badge/Python-3.10%20%7C%203.11-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![PyTorch 2.6+](https://img.shields.io/badge/PyTorch-2.6%2B-EE4C2C?logo=pytorch&logoColor=white)](https://pytorch.org/)
+[![Transformers 4.57.6](https://img.shields.io/badge/Transformers-4.57.6-FFD21E)](https://huggingface.co/docs/transformers/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Python 3.8+](https://img.shields.io/badge/python-3.8+-blue.svg)](https://www.python.org/downloads/)
-[![PyTorch](https://img.shields.io/badge/PyTorch-2.0+-ee4c2c.svg)](https://pytorch.org/)
 
-**MADLLM** 是一个基于大语言模型（LLM）监督微调（SFT）的多智能体协同决策框架。项目将多智能体交互决策建模为序列生成任务，利用 LLM 的上下文理解与模式识别能力，替代传统多智能体强化学习（MARL）中的策略网络，在 AR 移动边缘计算（MEC）资源分配场景中实现了显著的性能提升与跨场景泛化。
+**MADLLM（Multi-Agent Decision Large Language Model）** 是一个面向增强现实（AR）移动边缘计算场景的多智能体离线决策框架。它把多个 AR 用户的状态、目标回报和历史动作组织成全局交错序列，使用预训练语言模型预测离散资源配置动作，并支持 LoRA 参数高效微调。
 
----
+本仓库包含 AR/MEC 仿真环境、轨迹转换工具、episode-aware 数据集、LLM 策略网络、训练/测试入口，以及覆盖数据管线、模型后端和检查点读写的回归测试。
 
-## 目录
+> 本项目是研究原型。预训练模型和经验池未纳入 Git；完整运行前请先阅读[数据与模型准备](#数据与模型准备)和[已知限制](#已知限制)。
 
-- [核心思想](#核心思想)
-- [系统架构](#系统架构)
-  - [多智能体模型](#多智能体模型)
-  - [LLM 策略网络](#llm-策略网络)
-  - [序列化决策建模](#序列化决策建模)
-  - [增量贡献度机制](#增量贡献度机制)
-- [训练流程](#训练流程)
-- [支持的大语言模型](#支持的大语言模型)
-- [项目结构](#项目结构)
-- [快速开始](#快速开始)
-- [实验结果](#实验结果)
-- [技术特点](#技术特点)
+## 工作流程
 
----
-
-## 核心思想
-
-传统多智能体强化学习（如 COMA、MADDPG）依赖独立的策略网络，面临 **信用分配困难**、**训练不稳定**、**跨场景泛化弱** 等挑战。
-
-MADLLM 的核心创新在于：
-
-> **将多智能体决策转化为 LLM 的序列生成任务。**
-
-借鉴 Decision Transformer 的思想，将多智能体在环境中的交互轨迹结构化为序列，通过 LLM 的自注意力机制同时建模智能体间的协作关系与时间维度的上下文依赖，实现端到端的策略学习。
-
-| 维度 | 传统 MARL | MADLLM (本框架) |
-| :--- | :--- | :--- |
-| 策略表示 | 独立神经网络 | 预训练 LLM + LoRA 微调 |
-| 智能体交互建模 | 显式消息传递 / 隐式参数共享 | LLM 自注意力统一建模 |
-| 信用分配 | COMA / VDN / QMIX | 增量贡献度令牌（Incremental Contribution） |
-| 泛化能力 | 有限（需重新训练） | 强（跨智能体数量迁移） |
-| 参数效率 | 全参数训练 | LoRA (<1% 可训练参数) |
-
----
-
-## 系统架构
-
-### 多智能体模型
-
-系统在 AR 边缘计算场景中部署 **5 个协同智能体**，每个智能体对应一个 AR 用户：
-
-```
-                    ┌──────────────────────────────┐
-                    │       边缘基站 (GPU 池)        │
-                    │  ┌──────────────────────────┐ │
-                    │  │    资源调度器 (Heuristic)  │ │
-                    │  │    GPU 批处理: 1/2/4/.../64 │ │
-                    │  └──────────────────────────┘ │
-                    └──────┬───┬───┬───┬───┬────────┘
-                           │   │   │   │   │
-                    ┌──────┴─┐ ┌┴──┐ ┌┴──┐ ┌┴──┐ ┌┴──────┐
-                    │Agent 0 │ │ 1 │ │ 2 │ │ 3 │ │Agent 4│
-                    │User 0  │ │   │ │   │ │   │ │User 4 │
-                    └────────┘ └───┘ └───┘ └───┘ └───────┘
+```mermaid
+flowchart LR
+    A[多智能体轨迹 JSON] --> B[ExperiencePool]
+    B --> C[Episode 边界与 Reward-to-Go]
+    C --> D[24 维状态编码器]
+    D --> E[LLM 策略骨干]
+    E --> F[16 类动作预测]
+    F --> G[AR/MEC 环境评估]
+    H[目标回报 / Agent ID / pre_r] --> E
+    I[LoRA 可选] --> E
 ```
 
-**每个智能体的状态空间（24 维）：**
+训练路径采用离线监督学习：从已有策略轨迹中构造滑动窗口，以动作分类交叉熵训练策略。测试时，模型在仿真环境中按“时间步 → Agent ID”的顺序生成动作，并持续更新目标回报。
 
-| 特征组 | 维度 | 说明 |
-| :--- | :--- | :--- |
-| 当前窗口处理时延 / 上传时延 | 2 | 本时间窗口内的平均延迟 |
-| 上一窗口处理时延 / 上传时延 | 2 | 上一时间窗口的平均延迟 |
-| 累积 QoS（当前 / 上一步） | 2 | 体验质量指标 |
-| 上一动作 (one-hot) | 16 | 帧率 x 压缩率的离散动作 |
-| 带宽估计（当前 / 上一步） | 2 | 可用带宽状态 |
+## 核心设计
 
-**动作空间（16 个离散动作）：**
+### AR 资源分配环境
 
-帧率 × 压缩率的组合：
+默认配置包含 5 个 AR 用户和 1 个共享 GPU 资源池。用户之间不直接通信，而是通过带宽和服务端处理资源形成协作与竞争关系。
 
-```
-帧率:     15 / 30 / 60 FPS
-压缩率:   0.2 / 0.4 / 0.6 / 0.8 / 1.0
-→ 3 × 5 = 15 种动作 + 1 种 "不动作"
-```
+| 项目 | 默认设置 | 说明 |
+| --- | ---: | --- |
+| 智能体数量 | 5 | 每个智能体对应一个 AR 用户 |
+| 局部观测 | 24 维 | 6 个时延/QoS 标量 + 16 维上一动作 one-hot + 2 个带宽特征 |
+| 动作空间 | 16 | 动作 0 表示保持；动作 1–15 对应 3 档帧率 × 5 档压缩率 |
+| 帧率 | 15 / 30 / 60 FPS | 用户侧采样频率 |
+| 压缩率 | 0.2 / 0.4 / 0.6 / 0.8 / 1.0 | 图像质量与传输开销的权衡 |
+| 团队奖励 | `mean(QoS) - penalty × std(QoS)` | 同时考虑平均体验与用户公平性 |
 
-**智能体交互机制：**
+### 结构化决策序列
 
-智能体之间无直接消息传递，而是通过共享基站 GPU 资源池形成隐式协作——一个智能体占用更多 GPU 批处理资源将导致其他智能体请求排队等待，从而在全局奖励信号的引导下实现自适应的资源竞争与协调。
+启用 `pre_r` 时，每条智能体决策记录被编码为 13 个类型化令牌：
 
-### LLM 策略网络
-
-核心模型 `OfflineRLPolicy`（`plm_special/models/rl_policy.py`）将预训练 LLM 作为策略骨干，通过多层嵌入将多智能体决策信息编码为序列，输入 LLM 生成动作预测。
-
-```
-输入序列构造:
-┌──────────────────────────────────────────────────────────┐
-│  时间步 t=1                                               │
-│  ┌─────┐ ┌──────┐ ┌───────┐ ┌───────────────────────┐   │
-│  │ R_t │ │id_m  │ │pre_r  │ │ 9维观测特征 (obs_1~9) │   │
-│  └─────┘ └──────┘ └───────┘ └───────────────────────┘   │
-│  ┌─────────┐                                              │
-│  │ a_{t-1} │                                              │
-│  └─────────┘                                              │
-├──────────────────────────────────────────────────────────┤
-│  时间步 t=2  (同结构)                                      │
-├──────────────────────────────────────────────────────────┤
-│  ...                                                     │
-├──────────────────────────────────────────────────────────┤
-│  时间步 t=K  (滑动窗口截断)                                │
-└──────────────────────────────────────────────────────────┘
-                         │
-                         ▼
-              ┌──────────────────┐
-              │  LayerNorm       │
-              └────────┬─────────┘
-                       │
-                       ▼
-              ┌──────────────────┐
-              │  预训练 LLM      │
-              │  (LoRA 微调)     │
-              │  自注意力建模     │
-              └────────┬─────────┘
-                       │
-                       ▼
-              ┌──────────────────┐
-              │  Action Head     │
-              │  Linear → 16类   │
-              └──────────────────┘
-                       │
-                       ▼
-                  动作预测 a_t
+```text
+[R_t, agent_id, pre_r,
+ current_delay, current_upload,
+ previous_delay, previous_upload,
+ current_qos, previous_qos,
+ previous_action_one_hot,
+ current_bandwidth, previous_bandwidth,
+ action_t]
 ```
 
-**9 维观测特征编码：**
+- 时间步嵌入会加到各类型令牌上，不额外占用令牌位置。
+- 训练时从 `action_t` 之前的隐藏状态预测当前动作，动作令牌用于后续决策的历史上下文。
+- 多智能体记录按环境时间步全局交错；同一步中先决策的智能体对后续智能体可见。
+- `--w` 表示保留的智能体决策记录数。模型还会按基座模型的上下文上限，在完整记录边界上截断历史。
+- 设置 `--use-pre-r 0` 后移除 `pre_r` 令牌，每条记录使用 12 个令牌。
 
-每个智能体的局部观测通过 `UserObsEncoder`（`state_encoder.py`）编码为 256 维特征向量，再分别通过独立的线性层映射到 LLM 嵌入空间：
+### `pre_r` 前缀贡献特征
 
-| 编号 | 特征 | 含义 |
-| :--- | :--- | :--- |
-| 1 | delay | 处理时延 |
-| 2 | throughput | 吞吐量 |
-| 3 | loss | 丢包率 |
-| 4 | jitter | 抖动 |
-| 5 | buffer | 缓冲区状态 |
-| 6 | playtime | 播放时长 |
-| 7 | action_feat | 动作特征 |
-| 8 | band1 | 当前带宽估计 |
-| 9 | band2 | 上一带宽估计 |
+对智能体 `i`，`pre_r` 使用**上一环境步**中智能体 `0..i` 的个体 QoS 计算：
 
-### 序列化决策建模
-
-每个决策单元由 **13 个令牌** 组成：
-
-```python
-# rl_policy.py:136-151
-stacked_input = torch.cat((
-    returns_embeddings,      # 1. 目标回报 R_t
-    agent_id_embeddings,     # 2. 智能体标识 id_m
-    pre_r_embeddings,        # 3. 增量贡献度 pre_r
-    delay_emb,               # 4. 处理时延
-    throughput_emb,          # 5. 吞吐量
-    loss_emb,                # 6. 丢包率
-    jitter_emb,              # 7. 抖动
-    buffer_emb,              # 8. 缓冲区
-    playtime_emb,            # 9. 播放时长
-    action_feat_emb,         # 10. 动作特征
-    band1_emb,               # 11. 带宽 (当前)
-    band2_emb,               # 12. 带宽 (上一步)
-    action_embeddings        # 13. 上一动作 a_{t-1}
-), dim=0)
+```text
+pre_r(i) = mean(qos[0:i+1]) - penalty × std(qos[0:i+1])
 ```
 
-多智能体的决策序列按时间步交错排列：
+它是前缀团队得分，不是相邻前缀之差。使用上一环境步的信息，可避免把当前动作执行后才能得到的结果泄漏进策略输入。
 
-```
-[R^1_t, id^1, pre_r^1, obs^1, a^1] [R^2_t, id^2, pre_r^2, obs^2, a^2] ... [R^N_t, id^N, pre_r^N, obs^N, a^N]
-```
+### 数据一致性
 
-LLM 通过自注意力机制同时捕获：
-- **时间维度依赖**：历史决策对当前的影响
-- **智能体间交互**：不同智能体在同一时间步的协作/竞争关系
+当前数据管线会：
 
-### 增量贡献度机制
+- 按 `(episode, step, agent_id)` 去重累积保存的轨迹文件；
+- 在 episode 边界内构造滑动窗口和 Reward-to-Go；
+- 对同一环境步内重复写入的团队奖励只累计一次，再广播给该步的智能体记录；
+- 校验状态维度、动作范围、Agent ID、时间步顺序以及数值是否有限；
+- 兼容缺少显式边界字段的旧版 `ExperiencePool` pickle。
 
-增量贡献度（Incremental Contribution, `pre_r`）是本框架解决多智能体 **信用分配问题** 的关键机制。
+## 支持的模型
 
-**问题背景：** 在部分可观测的多智能体环境中，全局奖励信号无法准确反映单个智能体的贡献。传统方法（如 COMA 的反事实基线）需要额外的评论家网络。
+模型通过本地 Hugging Face 目录加载。名称和规模别名由 `AR_MALLM/config.py` 定义：
 
-**MADLLM 的方案：** 将增量贡献度作为输入令牌直接编码到序列中，让 LLM 隐式学习个体贡献与全局奖励之间的关系。
+| `--plm-type` | 可用 `--plm-size` | LoRA |
+| --- | --- | --- |
+| `gpt2` | `small`, `base`, `large`, `xl` | 支持 |
+| `llama` | `base` | 支持 |
+| `mistral` | `base` | 支持 |
+| `opt` | `xxs`, `xs`, `small`, `base`, `large` | 支持 |
+| `t5-lm` | `small`, `base`, `large`, `xl` | 支持 |
 
-```python
-# AR_env/AR_env_rl.py - 增量贡献度计算
-def get_tp_pre_add_r(self, t_ep, id):
-    """
-    基于在线 Welford 算法计算每个智能体的增量贡献度
-    pre_r_i = mean(QoS[0:i+1]) - penalty * std(QoS[0:i+1])
-    """
-    for i in range(self.max_user_num):
-        r2 = np.std(r[0:i+1]) if len(r[0:i+1]) > 1 else 0
-        r_pre[i] = sum(r[0:i+1]) / (i+1) - self.penalty * r2
-    return r_pre[id]
-```
+`size` 是本地目录别名，实际隐藏维度会从模型自身的 `config.json` 读取。Llama 的多卡切分入口为 `--device-out` 和 `--device-mid`。
 
-**计算逻辑：** 按智能体索引顺序，逐步累加计算部分团队奖励，第 `i` 个智能体的增量贡献度即为加入该智能体后团队奖励的变化量。
+## 数据与模型准备
 
----
+### 1. 安装
 
-## 训练流程
-
-MADLLM 采用 **离线强化学习** 范式，训练分为三个阶段：
-
-```
-阶段 1: 经验收集              阶段 2: LLM 监督微调            阶段 3: 在线评估
-┌────────────────┐          ┌──────────────────┐          ┌────────────────┐
-│ COMA 算法与环境 │          │   加载预训练 LLM  │          │  加载微调模型   │
-│ 交互收集轨迹    │ ──────▶  │   + LoRA 适配器   │ ──────▶  │  AR 环境在线   │
-│ 计算增量贡献度  │          │   SFT 训练       │          │  决策评估       │
-└────────────────┘          └──────────────────┘          └────────────────┘
-    make_exp_pool.py            run_plm.py              evaluate.py / test.py
-```
-
-**阶段 1 — 经验池构建：**
-- 运行传统 MARL 算法（COMA）与环境交互
-- 收集状态、动作、奖励轨迹
-- 在线计算每个智能体每步的增量贡献度
-- 保存为 `ExperiencePool` 格式
-
-**阶段 2 — LLM 监督微调（SFT）：**
-- 加载预训练 LLM（如 Llama-7B），冻结原始参数
-- 注入 LoRA 适配器（rank=128），仅训练约 0.1% 参数
-- 将经验池数据构造成结构化序列
-- 以交叉熵损失训练模型预测最优动作
-- 梯度累积（32 步）+ Warmup（2000 步）+ 余弦衰减
-
-**阶段 3 — 在线评估：**
-- 加载微调后的模型权重
-- 在 AR 环境中进行在线决策
-- 支持跨场景测试（如 5 智能体训练 → 3/4 智能体评估）
-
----
-
-## 支持的大语言模型
-
-| 模型 | 可用规模 | 嵌入维度 | Transformer 层数 |
-| :--- | :--- | :--- | :--- |
-| **Llama** | base (7B) | 4096 | 32 |
-| **Mistral** | base (7B) | 4096 | 32 |
-| **GPT-2** | small / base / large / xl | 768 / 1024 / 1280 / 1600 | 12 / 24 / 36 / 48 |
-| **OPT** | xxs / xs / small / base / large | 512 / 2048 / 2560 / 4096 / 5120 | 16 / 32 / 32 / 32 / 40 |
-| **T5-LM** | small / base / large / xl | 512 / 768 / 4096 / 2048 | 6 / 12 / 24 / 24 |
-
-所有模型均通过 HuggingFace Transformers 加载，支持 LoRA 参数高效微调。Llama 和 Mistral 的实现额外支持 **Early Stopping**（提前退出中间层），可用于推理加速和消融实验。
-
----
-
-## 项目结构
-
-```
-AR_MALLM/
-├── config.json                   # RL 环境、智能体、训练全局配置
-├── config.py                     # LLM 训练超参数与模型规格定义
-├── rw_config.py                  # 配置文件读写工具
-├── run_plm.py                    # 主入口：LLM 微调启动脚本
-├── make_exp_pool.py              # 阶段 1：经验池生成脚本
-│
-├── AR_env/                       # 多智能体 AR 资源分配环境
-│   ├── AR_env_rl.py              # 核心环境类（状态转移、奖励计算、增量贡献度）
-│   ├── User.py                   # 智能体实现（状态空间、动作空间、观测生成）
-│   ├── BaseStation.py            # 基站模拟（GPU 批处理调度）
-│   ├── DQN_Agent.py              # DQN 智能体（用于经验收集）
-│   ├── episode_runner_rl.py      # Episode 执行器
-│   ├── episode_batch.py          # 批量数据采集
-│   ├── mix_dqn_runner.py         # 混合 DQN 运行器
-│   ├── DemostrateModule.py       # 演示模块
-│   ├── eva_model.py              # 模型评估工具
-│   ├── test_90_model.py          # 90 步测试脚本
-│   └── assist_func.py            # 辅助函数
-│
-├── plm_special/                  # LLM 训练与推理模块
-│   ├── trainer.py                # 训练循环（梯度累积、学习率调度、检查点保存）
-│   ├── evaluate.py               # 模型评估脚本
-│   ├── test.py                   # 测试脚本
-│   ├── models/
-│   │   ├── rl_policy.py          # 核心：LLM 策略网络 (OfflineRLPolicy)
-│   │   ├── state_encoder.py      # 智能体观测编码器 (UserObsEncoder)
-│   │   ├── low_rank.py           # LoRA 参数高效微调配置
-│   │   ├── gpt2.py               # GPT-2 模型封装
-│   │   ├── llama.py              # Llama 模型封装（含 Early Stopping）
-│   │   ├── mistral.py            # Mistral 模型封装
-│   │   ├── opt.py                # OPT 模型封装
-│   │   └── t5.py                 # T5-LM 模型封装
-│   ├── data/
-│   │   ├── dataset.py            # 经验数据集（滑动窗口采样、奖励归一化）
-│   │   └── exp_pool.py           # 经验池数据结构
-│   └── utils/
-│       ├── plm_utils.py          # LLM 加载工具（多模型统一接口）
-│       ├── utils.py              # 通用工具函数
-│       └── console_logger.py     # 控制台日志
-│
-└── baseline_special/             # 基线算法对比
-    ├── a3c.py                    # A3C 算法（TensorFlow 实现）
-    ├── env.py                    # 基线环境
-    ├── trace_generator.py        # 带宽轨迹生成
-    └── utils/
-        ├── constants.py          # 常量与配置
-        └── utils.py              # 工具函数
-```
-
----
-
-## 快速开始
-
-### 环境要求
-
-- Python 3.8+
-- CUDA 11.7+（GPU 训练）
-- PyTorch 2.0+
-
-### 安装
+推荐使用 Python 3.10 或 3.11。GPU 用户应先安装与驱动/CUDA 匹配的 PyTorch，再安装项目依赖。
 
 ```bash
-# 克隆仓库
 git clone https://github.com/senyuLian/MADLLM.git
-cd MADLLM/AR_MALLM
+cd MADLLM
 
-# 安装依赖
+python -m venv .venv
+
+# Windows PowerShell
+.venv\Scripts\Activate.ps1
+
+# Linux / macOS
+source .venv/bin/activate
+
+python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-### 下载预训练模型
-
-将 HuggingFace 格式的预训练模型放入 `downloaded_plms/` 目录：
+如需运行测试，再安装开发依赖：
 
 ```bash
-mkdir -p ../downloaded_plms
-# 下载 Llama-7B、GPT-2、Mistral-7B 等模型到该目录
+pip install -r requirements-dev.txt
 ```
 
-### 运行
+旧版 TensorFlow A3C 基线的依赖被单独放在 `requirements-baseline.txt`。建议为它创建 Python 3.8–3.10 的独立环境，不要与主训练环境混装。
 
-**第一步：生成经验池**
+### 2. 准备本地预训练模型
+
+将 Hugging Face 格式的模型放到以下目录结构中：
+
+```text
+downloaded_plms/
+├── gpt2/
+│   └── small/
+├── llama/
+│   └── base/
+├── mistral/
+│   └── base/
+├── opt/
+│   └── xxs/
+└── t5-lm/
+    └── small/
+```
+
+例如，`--plm-type gpt2 --plm-size small` 会读取 `downloaded_plms/gpt2/small/`。目录中至少需要对应模型的 Hugging Face 配置、权重和 tokenizer 文件。
+
+### 3. 准备经验池
+
+后续命令均从 `AR_MALLM/` 目录运行：
 
 ```bash
-python make_exp_pool.py
+cd AR_MALLM
+python make_exp_pool.py --input-pattern "path/to/training_data*.json" --output "artifacts/exp_pools/exp_pool.pkl" --penalty 0.5
 ```
 
-**第二步：LLM 监督微调**
+轨迹记录的核心字段如下：
+
+| 字段 | 必需 | 说明 |
+| --- | :---: | --- |
+| `agent_id` | 是 | 从 0 开始的智能体编号 |
+| `obs` | 是 | 长度为 24 的局部观测 |
+| `agent_action` | 是 | `[0, 15]` 范围内的离散动作 |
+| `reward` | 是 | 当前环境步的团队奖励；同一步各智能体应一致 |
+| `episode`, `step` | 推荐 | 用于去重、episode 边界和环境步级 RTG |
+| `agent_reward` | 推荐 | 缺少 `pre_r` 时，用于重建上一环境步的前缀得分 |
+| `pre_r` | 否 | 已提供时直接使用，否则由转换脚本重建 |
+| `agent_active` | 否 | 缺省为 `true` |
+
+也可以下载原项目提供的预构建经验池：[`AR_exp_pool_coma_90_0std_dta_2000.pkl`](https://pan.quark.cn/s/83d038fdc923)（提取码：`zXFN`），并放到默认位置：
+
+```text
+AR_MALLM/artifacts/exp_pools/AR_exp_pool_coma_90_0std_dta_2000.pkl
+```
+
+> `pickle` 可以执行任意代码，只加载你信任来源的经验池文件。
+
+## 训练与测试
+
+### 训练
+
+下面的示例使用 GPT-2 Small 和 LoRA，适合先验证完整流程：
 
 ```bash
-python run_plm.py --adapt --grad-accum-steps 32 \
-    --plm-type llama --plm-size base --rank 128 \
-    --device cuda:0 --lr 0.0001 --warmup-steps 2000 \
-    --num-epochs 10 --eval-per-epoch 2
+python run_plm.py --adapt --exp-pool-path artifacts/exp_pools/exp_pool.pkl --plm-type gpt2 --plm-size small --rank 8 --device cuda:0 --num-epochs 10 --grad-accum-steps 32
 ```
 
-**关键参数说明：**
+Llama 示例：
+
+```bash
+python run_plm.py --adapt --exp-pool-path artifacts/exp_pools/exp_pool.pkl --plm-type llama --plm-size base --rank 128 --device cuda:0 --num-epochs 10 --grad-accum-steps 32
+```
+
+训练日志和检查点会写入 `AR_MALLM/data/ft_plms/`。设置 `--rank -1` 使用全参数微调；正整数启用对应秩的 LoRA。
+
+### 测试
+
+测试时需使用与训练一致的基座模型、LoRA rank、经验池及结构参数：
+
+```bash
+python run_plm.py --test --exp-pool-path artifacts/exp_pools/exp_pool.pkl --plm-type gpt2 --plm-size small --rank 8 --model-dir "data/ft_plms/.../early_stop_-1_checkpoint/9" --device cuda:0
+```
+
+也可在一次调用中使用 `--adapt --test`。未传 `--model-dir` 时，程序会在当前参数对应的实验目录中依次查找 best model 和最新的数字编号检查点。测试结果写入 `AR_MALLM/artifacts/results/`。
+
+`pre_r` 消融有两种方式：
+
+```bash
+# 训练一个不包含 pre_r 令牌的模型
+python run_plm.py --adapt --exp-pool-path artifacts/exp_pools/exp_pool.pkl --plm-type gpt2 --plm-size small --rank 8 --use-pre-r 0 --device cuda:0
+
+# 保持模型结构不变，仅在评估时把 pre_r 替换为常量
+python run_plm.py --test --exp-pool-path artifacts/exp_pools/exp_pool.pkl --plm-type gpt2 --plm-size small --rank 8 --model-dir "path/to/checkpoint" --ablate-pre-r --pre-r-constant 0 --device cuda:0
+```
+
+### 常用参数
 
 | 参数 | 默认值 | 说明 |
-| :--- | :--- | :--- |
-| `--plm-type` | llama | LLM 类型：llama / gpt2 / mistral / opt / t5-lm |
-| `--plm-size` | base | 模型规模：见上方模型支持表 |
-| `--rank` | 128 | LoRA 秩（越大可训练参数越多） |
-| `--lr` | 1e-4 | 学习率 |
-| `--num-epochs` | 80 | 训练轮数 |
-| `--grad-accum-steps` | 32 | 梯度累积步数（等效大 batch size） |
-| `--warmup-steps` | 2000 | 学习率预热步数 |
-| `--device` | cuda:0 | 训练设备 |
+| --- | ---: | --- |
+| `--plm-type` | `gpt2` | 模型家族 |
+| `--plm-size` | `base` | 本地模型目录别名 |
+| `--rank` | `-1` | `-1` 为全参数微调，正整数为 LoRA rank |
+| `--w` | `20` | 滑动窗口中的智能体决策记录数 |
+| `--gamma` | `1.0` | Reward-to-Go 折扣因子 |
+| `--scale` | `1000` | 训练回报缩放系数 |
+| `--target-return-scale` | `1.0` | 测试初始目标回报相对数据集最大 RTG 的倍数 |
+| `--penalty` | `0.5` | 公平性标准差惩罚系数 |
+| `--use-pre-r` | `1` | 是否把 `pre_r` 编码为输入令牌 |
+| `--num-epochs` | `80` | 训练轮数 |
+| `--grad-accum-steps` | `32` | 梯度累积步数 |
+| `--device` | 自动检测 | 有 CUDA 时默认为 `cuda:0`，否则为 `cpu` |
 
-**第三步：评估与测试**
+完整参数请运行：
 
 ```bash
-# 标准评估
-python plm_special/evaluate.py
-
-# 跨场景泛化测试
-python plm_special/test.py
+python run_plm.py --help
+python make_exp_pool.py --help
 ```
 
-### 使用预构建数据集
+## 验证
 
-经验池数据也可直接下载：
-
-- 夸克网盘：`AR_exp_pool_coma_90_0std_dta_2000.pkl`
-- 链接：https://pan.quark.cn/s/83d038fdc923
-- 提取码：zXFN
-
----
-
-## 实验结果
-
-### 主实验（5 智能体）
-
-| 方法 | 总和 QoS (↑) | 公平性指标 Std (↓) |
-| :--- | :---: | :---: |
-| **MADLLM (Llama-7B + LoRA)** | **4075.15** | **165.25** |
-| COMA (Baseline) | 4904.83 | 161.18 |
-
-
-
-### 跨场景泛化
-
-| 训练场景 | 测试场景 | MADLLM 性能衰减 | COMA 性能衰减 |
-| :--- | :--- | :---: | :---: |
-| 5 智能体 | 4 智能体 | **< 8%** | ~25% |
-| 5 智能体 | 3 智能体 | **< 15%** | ~45% |
-
-MADLLM 在未见过的智能体数量场景中展现出显著的泛化优势，证明 LLM 的上下文学习能力可有效适应多智能体规模变化。
-
----
-
-## 技术特点
-
-### 1. LLM 作为多智能体策略骨干
-
-利用预训练 LLM 的强大序列建模能力，通过自注意力机制统一建模多智能体间的协作与竞争关系，无需设计复杂的信息共享机制。
-
-### 2. 增量贡献度解决信用分配
-
-引入基于 Welford 在线算法计算的增量贡献度令牌（`pre_r`），将每个智能体对团队目标的边际贡献显式编码为输入，使 LLM 能够学习个体行为与全局奖励之间的因果关系。
-
-### 3. 参数高效微调 (LoRA)
-
-冻结预训练 LLM 的全部参数，仅通过 LoRA 注入极少量的可训练参数（约 0.1%），在保持 LLM 原有知识的同时实现策略适配。
-
-### 4. 滑动窗口推理
-
-采用固定长度 $K$ 的滑动窗口截断输入序列，将自注意力计算复杂度从 $O(T^2)$ 降低至 $O(K^2)$，支持长时间 episode 的实时决策。
-
-### 5. Early Stopping 层级退出
-
-Llama/Mistral 模型封装支持在中间 Transformer 层提前退出推理（`stop_layer_idx` 参数），可用于：
-- 推理加速：在精度损失可控的前提下减少计算量
-- 消融实验：分析不同层级特征对决策质量的影响
-
-### 6. 多模型后端支持
-
-统一接口支持 GPT-2、Llama、Mistral、OPT、T5-LM 五种模型家族，可灵活选择不同规模（512 维 ~ 5120 维嵌入）的基座模型进行实验对比。
-
----
-
-## 配置说明
-
-### 环境配置 (`config.json`)
-
-```json
-{
-    "env_config": {
-        "n_state": 130,      // 全局状态维度
-        "n_agent": 5         // 智能体数量
-    },
-    "agent_config": {
-        "n_action": 16,      // 离散动作数量
-        "n_obs": 24          // 单智能体观测维度
-    },
-    "AR_env_config": {
-        "max_user_num": 5,                    // 最大用户数
-        "user_arrive_time": [0, 10000, 20000, 30000, 40000],  // 用户到达时间 (ms)
-        "user_active_time": 50,               // 用户活跃时长 (episodes)
-        "penalty": 1.0,                       // 公平性惩罚系数
-        "BS_alg": "new_heur_inter"            // 基站调度算法
-    }
-}
+```bash
+# 在仓库根目录执行
+python -m pytest -q
+python -m compileall -q AR_MALLM
 ```
 
-### 训练超参数 (`config.py`)
+测试覆盖以下关键路径：
 
-```python
-lr = 1e-4              # 学习率
-weight_decay = 1e-4    # 权重衰减
-warmup_steps = 2000    # 学习率预热步数
-num_epochs = 80        # 训练轮数
-grad_accum_steps = 32  # 梯度累积步数
-context_window = 20    # 滑动窗口长度
-state_feature_dim = 256  # 状态编码器输出维度
-penalty = 1.0          # 公平性惩罚系数
+- episode 边界、轨迹去重、`pre_r` 重建和环境步级 Reward-to-Go；
+- 全局交错推理历史与初始强制动作；
+- GPT-2、Llama、Mistral、OPT、T5-LM 后端前向/反向；
+- LoRA 与全量检查点的保存、加载和时间步嵌入兼容。
+
+## 项目结构
+
+```text
+MADLLM/
+├── README.md
+├── requirements.txt              # 主训练环境
+├── requirements-dev.txt          # pytest 等开发依赖
+├── requirements-baseline.txt     # 可选的旧版 TensorFlow 基线
+├── pytest.ini
+└── AR_MALLM/
+    ├── config.json               # AR 环境与传统 RL 配置
+    ├── config.py                 # LLM 训练默认值和路径
+    ├── make_exp_pool.py          # JSON 轨迹 → ExperiencePool
+    ├── run_plm.py                # 训练/测试统一入口
+    ├── AR_env/                   # AR/MEC 仿真环境与轨迹采集
+    ├── baseline_special/         # A3C 等传统基线
+    ├── plm_special/
+    │   ├── data/                 # 经验池和 episode-aware 数据集
+    │   ├── models/               # 策略、状态编码器和五类 PLM 后端
+    │   ├── evaluate.py
+    │   ├── test.py
+    │   └── trainer.py
+    └── tests/                    # 回归测试
 ```
 
----
+## 已知限制
 
-## 相关信息
+- 仓库未包含原 COMA 数据采集所依赖的 `agents_controller.py` / `BasicMAC`。因此目前可以转换已有 `training_data*.json` 或使用预构建经验池，但无法仅凭本仓库完整重跑 COMA 采集阶段。
+- 预训练模型、经验池和训练检查点体积较大，均需单独准备。
+- Llama/Mistral 等 7B 级模型通常需要高显存 GPU；CPU 更适合运行测试和小模型冒烟验证。
+- 本仓库面向科研复现，不应直接用于生产资源调度。
 
-- **专利**：一种基于大语言模型 SFT 的多智能体决策方法（人工智能与计算机网络交叉技术领域）
-- **联系方式**：752384946@qq.com
-- **问题反馈**：欢迎提交 Issue 或 Pull Request
+## 实验结果说明
 
----
+测试入口会输出：总团队奖励、所有用户 QoS 总和、用户 QoS 标准差以及分阶段统计。比较不同方法时，请固定经验池、带宽轨迹、随机种子、`penalty` 和用户到达配置，并同时报告 QoS（越高越好）与标准差（越低越公平）。
 
-## 许可证
+为避免混淆不同实验设置，本 README 不混用历史文档中口径不同的结果数字；正式论文或答辩材料应引用对应实验日志及配置快照。
 
-本项目基于 [MIT License](https://opensource.org/licenses/MIT) 开源。
+## 反馈
+
+欢迎提交 Issue 或 Pull Request。联系邮箱：`752384946@qq.com`。
+
+项目原 README 声明采用 MIT License。

@@ -1,9 +1,4 @@
-import os
-import sys
-import tempfile
 import torch
-
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from plm_special.models.rl_policy import OfflineRLPolicy
 
@@ -11,10 +6,10 @@ from plm_special.models.rl_policy import OfflineRLPolicy
 def test_pre_rs_can_be_disabled_without_changing_dataset():
     class DummyEncoder(torch.nn.Module):
         def forward(self, x):
-            return [x[:, :, 0:1], x[:, :, 1:2], x[:, :, 2:3], x[:, :, 3:4], x[:, :, 4:5], x[:, :, 5:6], x[:, :, 6:7], x[:, :, 7:8], x[:, :, 8:9]]
+            return [x[:, :, index:index + 1] for index in range(9)]
 
     class DummyPLM(torch.nn.Module):
-        def forward(self, inputs_embeds, attention_mask=None, output_hidden_states=False, stop_layer_idx=None):
+        def forward(self, inputs_embeds, **_kwargs):
             batch, seq_len, _ = inputs_embeds.shape
             last_hidden_state = torch.zeros(batch, seq_len, inputs_embeds.shape[-1])
             return {'last_hidden_state': last_hidden_state}

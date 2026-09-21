@@ -9,54 +9,46 @@ except ModuleNotFoundError:
 
 
 def process_batch(batch, device='cpu'):
-    """
-    Process batch of data.
-    """
+    """Convert a dataset batch without collapsing batch/sequence dimensions."""
     agent_ids, pre_rs, states, actions, returns, timesteps = batch
-    
-    # 确保states是张量并移动到设备
-    if isinstance(states, (list, tuple)):
-        # 如果states是列表，先转换为numpy数组再转为张量
-        states = torch.as_tensor(np.array(states), dtype=torch.float32).to(device)
-    else:
-        # 如果已经是数组/张量，直接转换
-        states = torch.as_tensor(states, dtype=torch.float32).to(device)
-    
-    # 添加批次维度（如果不存在）
-    if states.dim() == 2:  # (max_length, 24)
-        states = states.unsqueeze(0)  # -> (1, max_length, 24)
-    
-    actions = torch.as_tensor(actions, dtype=torch.float32, device=device).reshape(1, -1)
-    # states = torch.cat(states, dim=0).unsqueeze(0).float().to(device)
-    labels = actions.long()
-    actions = ((actions + 1) / BITRATE_LEVELS).unsqueeze(2)          #存疑
-    agent_ids = torch.as_tensor(agent_ids, dtype=torch.float32, device=device).reshape(1, -1, 1)
-    pre_rs = torch.as_tensor(pre_rs, dtype=torch.float32, device=device).reshape(1, -1, 1)
-    returns = torch.as_tensor(returns, dtype=torch.float32, device=device).reshape(1, -1, 1)
-    timesteps = torch.as_tensor(timesteps, dtype=torch.int32, device=device).unsqueeze(0)
-    
+
+    states = torch.as_tensor(np.asarray(states), dtype=torch.float32, device=device)
+    if states.ndim == 2:
+        states = states.unsqueeze(0)
+    if states.ndim != 3:
+        raise ValueError(f'states must have shape (batch, sequence, features), got {states.shape}')
+
+    batch_size, sequence_length = states.shape[:2]
+
+    def sequence_tensor(value, dtype, name):
+        tensor = torch.as_tensor(value, dtype=dtype, device=device)
+        if tensor.ndim == 1:
+            tensor = tensor.unsqueeze(0)
+        if tensor.ndim != 2 or tensor.shape != (batch_size, sequence_length):
+            raise ValueError(
+                f'{name} must have shape {(batch_size, sequence_length)}, got {tuple(tensor.shape)}'
+            )
+        return tensor
+
+    raw_actions = sequence_tensor(actions, torch.float32, 'actions')
+    labels = raw_actions.long()
+    actions = ((raw_actions + 1) / BITRATE_LEVELS).unsqueeze(-1)
+    agent_ids = sequence_tensor(agent_ids, torch.float32, 'agent_ids').unsqueeze(-1)
+    pre_rs = sequence_tensor(pre_rs, torch.float32, 'pre_rs').unsqueeze(-1)
+    returns = sequence_tensor(returns, torch.float32, 'returns').unsqueeze(-1)
+    timesteps = sequence_tensor(timesteps, torch.long, 'timesteps')
 
     return agent_ids, pre_rs, states, actions, returns, timesteps, labels
-
-# def process_batch(batch, device='cpu'):
-
-#     states, actions, returns, timesteps = batch
-
-#     # 转换为张量
-#     states_tensor = torch.tensor([states[0]], dtype=torch.float32).unsqueeze(1).to(device)  # [1, 1, 24]
-#     actions_tensor = torch.tensor([actions[0]], dtype=torch.float32).to(device)
-#     returns_tensor = torch.tensor([returns[0]], dtype=torch.float32).unsqueeze(-1).to(device)
-#     timesteps_tensor = torch.tensor([timesteps[0]], dtype=torch.int32).to(device)
-#     print(states_tensor.shape)
-
-#     return states_tensor, actions_tensor, returns_tensor, timesteps_tensor, actions_tensor.long()
 
 
 def set_random_seed(seed):
     np.random.seed(seed)
     torch.manual_seed(seed)
-    torch.cuda.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.deterministic = True
     random.seed(seed)
 
 

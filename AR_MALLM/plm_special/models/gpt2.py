@@ -8,7 +8,6 @@ from transformers.models.gpt2.modeling_gpt2 import GPT2PreTrainedModel, GPT2Bloc
 from transformers.modeling_outputs import BaseModelOutputWithPastAndCrossAttentions
 from transformers.utils import add_start_docstrings, logging
 from transformers.utils.model_parallel_utils import get_device_map, assert_device_map
-from transformers.modeling_outputs import CausalLMOutputWithCrossAttentions
 
 
 
@@ -125,6 +124,9 @@ class GPT2Model(GPT2PreTrainedModel):
         )
         use_cache = use_cache if use_cache is not None else self.config.use_cache
         return_dict = return_dict if return_dict is not None else self.config.use_return_dict
+        if use_cache:
+            logger.warning_once('The MADLLM policy recomputes its context; disabling the GPT-2 KV cache.')
+            use_cache = False
 
         if input_ids is not None and inputs_embeds is not None:
             raise ValueError("You cannot specify both input_ids and inputs_embeds at the same time")
@@ -237,27 +239,35 @@ class GPT2Model(GPT2PreTrainedModel):
                 all_hidden_states = all_hidden_states + (hidden_states,)
 
             if self.gradient_checkpointing and self.training:
-
-                def create_custom_forward(module):
-                    def custom_forward(*inputs):
-                        # None for past_key_value
-                        return module(*inputs, use_cache, output_attentions)
-
-                    return custom_forward
+                def custom_forward(
+                    current_hidden_states,
+                    module=block,
+                    layer_head_mask=head_mask[i],
+                    layer_attention_mask=attention_mask,
+                    layer_position_ids=position_ids,
+                ):
+                    return module(
+                        current_hidden_states,
+                        past_key_values=None,
+                        cache_position=layer_position_ids[0],
+                        attention_mask=layer_attention_mask,
+                        head_mask=layer_head_mask,
+                        encoder_hidden_states=encoder_hidden_states,
+                        encoder_attention_mask=encoder_attention_mask,
+                        use_cache=False,
+                        output_attentions=output_attentions,
+                    )
 
                 outputs = torch.utils.checkpoint.checkpoint(
-                    create_custom_forward(block),
+                    custom_forward,
                     hidden_states,
-                    None,
-                    attention_mask,
-                    head_mask[i],
-                    encoder_hidden_states,
-                    encoder_attention_mask,
+                    use_reentrant=False,
                 )
             else:
                 outputs = block(
                     hidden_states,
-                    layer_past=layer_past,
+                    past_key_values=None,
+                    cache_position=position_ids[0],
                     attention_mask=attention_mask,
                     head_mask=head_mask[i],
                     encoder_hidden_states=encoder_hidden_states,

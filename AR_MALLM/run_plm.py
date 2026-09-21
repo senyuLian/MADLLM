@@ -3,15 +3,16 @@ import sys
 import numpy as np
 import torch
 import pickle
-import json
+import transformers
 from AR_env.assist_func import save_variable
 
-from transformers import GenerationMixin
-sys.modules['transformers.generation_utils'] = sys.modules['transformers']  # 补丁
+# Compatibility for older pickled objects that used the pre-v4.26 module path.
+sys.modules.setdefault('transformers.generation_utils', transformers)
 
 from argparse import ArgumentParser, ArgumentDefaultsHelpFormatter
+from pathlib import Path
 from pprint import pprint
-from munch import Munch
+from types import SimpleNamespace
 from torch import nn
 from torch.nn import CrossEntropyLoss
 from torch.optim import AdamW
@@ -26,33 +27,13 @@ from plm_special.test import test_on_env
 from plm_special.data.dataset import ExperienceDataset
 from plm_special.models.rl_policy import OfflineRLPolicy
 from plm_special.models.state_encoder import UserObsEncoder #
-from plm_special.models.low_rank import peft_model
+from plm_special.models.low_rank import load_peft_adapter, peft_model
 from plm_special.utils.utils import set_random_seed
 from plm_special.utils.plm_utils import load_plm
 from plm_special.utils.console_logger import ConsoleLogger
 
-
- #epoch使用完全部训练数据后一个训练轮次
-
-PLM_LAYER_SIZES = {
-    'gpt2': {
-        'base': 24,
-        'small': 12,
-        'large': 36,
-        'xl': 48
-    },
-    'llama': {
-        'base': 32,
-    },
-    't5-lm': { 
-        'base': 12,
-        'small': 6,
-        'large': 24,
-        'xl': 24
-    }
-}
-
 def save_model(args, model, save_dir):
+    os.makedirs(save_dir, exist_ok=True)
     if args.rank > 0:
         # save lora weights
         model.plm.save_pretrained(save_dir)
@@ -63,56 +44,72 @@ def save_model(args, model, save_dir):
         torch.save(model.state_dict(), os.path.join(save_dir, 'model.bin'))
 
 
+def _resize_timestep_embedding(model, num_embeddings):
+    if model.embed_timestep.num_embeddings == num_embeddings:
+        return
+    timestep_index = next(
+        index
+        for index, module in enumerate(model.modules_except_plm)
+        if module is model.embed_timestep
+    )
+    model.embed_timestep = nn.Embedding(num_embeddings, model.plm_embed_size).to(model.device)
+    model.max_ep_len = num_embeddings - 1
+    model.modules_except_plm[timestep_index] = model.embed_timestep
+
+
 def load_model(args, model, model_dir):
     if args.rank > 0:
-        # load lora weights
-        model.plm.load_adapter(model_dir, adapter_name='default')
+        # The default adapter already exists because run() constructs the PEFT
+        # model first. Loading another adapter with that name raises in PEFT.
+        load_peft_adapter(model.plm, model_dir)
         # load other modules except plm
         ckpt_path = os.path.join(model_dir, 'modules_except_plm.bin')
-        state_dict = torch.load(ckpt_path, map_location='cpu')
+        state_dict = torch.load(ckpt_path, map_location='cpu', weights_only=True)
 
         # Some older checkpoints were trained with a different max_ep_len, which changes
         # the size of the timestep embedding. Resize it to match the checkpoint before loading.
-        timestep_key = None
-        for key in state_dict.keys():
-            if key.endswith('weight') and key.split('.')[-2] == '3':
-                timestep_key = key
-                break
-        if timestep_key is not None:
-            ckpt_timestep_shape = state_dict[timestep_key].shape
-            if model.embed_timestep.weight.shape != ckpt_timestep_shape:
-                model.embed_timestep = nn.Embedding(ckpt_timestep_shape[0], model.plm_embed_size).to(model.device)
-                model.max_ep_len = ckpt_timestep_shape[0] - 1
-                for idx, module in enumerate(model.modules_except_plm):
-                    if isinstance(module, nn.Embedding):
-                        model.modules_except_plm[idx] = model.embed_timestep
-                        break
+        timestep_index = next(
+            index
+            for index, module in enumerate(model.modules_except_plm)
+            if module is model.embed_timestep
+        )
+        timestep_key = f'{timestep_index}.weight'
+        if timestep_key in state_dict:
+            _resize_timestep_embedding(model, state_dict[timestep_key].shape[0])
 
         model.modules_except_plm.load_state_dict(state_dict)
     else:
         # lora is disabled, load whole model
-        model.load_state_dict(torch.load(os.path.join(model_dir, 'model.bin')))
+        state_dict = torch.load(
+            os.path.join(model_dir, 'model.bin'),
+            map_location='cpu',
+            weights_only=True,
+        )
+        if 'embed_timestep.weight' in state_dict:
+            _resize_timestep_embedding(model, state_dict['embed_timestep.weight'].shape[0])
+        model.load_state_dict(state_dict)
     return model
 
 
 def adapt(args, model, exp_dataset, exp_dataset_info, checkpoint_dir, best_model_dir, eval_process_reward_fn):
     optimizer = AdamW(
-        model.parameters(),
+        (parameter for parameter in model.parameters() if parameter.requires_grad),
         lr=args.lr,
         weight_decay=args.weight_decay,
     )
-    lr_scheduler = LambdaLR(
-        optimizer,
-        lambda steps: min((steps + 1) / args.warmup_steps, 1)
-    )
+    if args.warmup_steps > 0:
+        lr_lambda = lambda steps: min((steps + 1) / args.warmup_steps, 1)
+    else:
+        lr_lambda = lambda _steps: 1.0
+    lr_scheduler = LambdaLR(optimizer, lr_lambda)
     #学习率预热器，前warmup_step步逐渐增加学习率，后保持稳定
     loss_fn = CrossEntropyLoss()
-    runner = Runner()
+    runner = Runner(config=args.runtime_config)
     trainer = Trainer(args, model=model, optimizer=optimizer, exp_dataset=exp_dataset, loss_fn=loss_fn, device=args.device, lr_scheduler=lr_scheduler, 
                       grad_accum_steps=args.grad_accum_steps)
 
     target_return = exp_dataset_info.max_return * args.target_return_scale
-    best_eval_return = 0.
+    best_eval_return = float('-inf')
 
     total_train_losses = []
 
@@ -161,7 +158,7 @@ def adapt(args, model, exp_dataset, exp_dataset_info, checkpoint_dir, best_model
 
 
 def test(args, model, exp_dataset_info, model_dir, eval_process_reward_fn):
-    runner = test_on_env()
+    runner = test_on_env(config=args.runtime_config)
     model = load_model(args, model, model_dir)
     print('Load model from:', model_dir)
     target_return = exp_dataset_info.max_return * args.target_return_scale
@@ -169,20 +166,20 @@ def test(args, model, exp_dataset_info, model_dir, eval_process_reward_fn):
     qos, std, all_std, _, ct_lst = runner.evaluate_on_AR_Env(
         args, model, target_return, eval_process_reward_fn
     )
-    config = get_config('config')
+    config = args.runtime_config
 
-    if not os.path.exists(config['Ex_config']['res_path']):
-        os.mkdir(config['Ex_config']['res_path'])
+    result_dir = Path(config['Ex_config']['res_path'])
+    result_dir.mkdir(parents=True, exist_ok=True)
 
     np.random.seed(0)
     torch.manual_seed(config['Ex_config']['random_seed'])
 
-    save_variable(runner.env.User_Qos_memory, config['Ex_config']['res_path'] + 'user_qos')
+    save_variable(runner.env.User_Qos_memory, result_dir / 'user_qos')
     for i in range(runner.env.max_user_num):
-        save_variable(runner.env.Users[i].frame_rate_memory, config['Ex_config']['res_path'] + 'frame_' + str(i))
-        save_variable(runner.env.Users[i].dense_rate_memory, config['Ex_config']['res_path'] + 'dense_' + str(i))
+        save_variable(runner.env.Users[i].frame_rate_memory, result_dir / f'frame_{i}')
+        save_variable(runner.env.Users[i].dense_rate_memory, result_dir / f'dense_{i}')
 
-    save_variable(ct_lst, config['Ex_config']['res_path'] +'ct_lst_test')
+    save_variable(ct_lst, result_dir / 'ct_lst_test')
     print('the test total qos = ' + str(qos))
     print('the std of users qos = ' + str(std))
     print('the all_std of users qos = ' + str(all_std))
@@ -190,24 +187,52 @@ def test(args, model, exp_dataset_info, model_dir, eval_process_reward_fn):
 
 
 def run(args):
-    assert args.plm_type in cfg.plm_types
-    assert args.plm_size in cfg.plm_sizes
-    assert args.exp_pool_path is not None, 'please specify a experience pool path for training'
+    if args.plm_type not in cfg.plm_types:
+        raise ValueError(f'unsupported PLM type: {args.plm_type}')
+    if args.plm_size not in cfg.plm_embed_sizes.get(args.plm_type, {}):
+        supported = ', '.join(cfg.plm_embed_sizes.get(args.plm_type, {}))
+        raise ValueError(f'{args.plm_type} does not support size {args.plm_size!r}; choose from: {supported}')
+    if args.exp_pool_path is None:
+        raise ValueError('please specify an experience pool path for training')
+    exp_pool_path = Path(args.exp_pool_path).expanduser().resolve()
+    if not exp_pool_path.is_file():
+        raise FileNotFoundError(
+            f'experience pool not found: {exp_pool_path}. Build one with make_exp_pool.py '
+            'or pass --exp-pool-path.'
+        )
+    args.exp_pool_path = str(exp_pool_path)
     config = get_config('config')
-    # 使用命令行传入的 penalty 更新环境配置，使 Env 和评估逻辑中的惩罚系数与当前实验一致
+    # Keep run-specific settings in memory. Mutating the tracked config.json
+    # made one experiment silently change every later experiment.
     config['AR_env_config']['penalty'] = args.penalty
-    # 将更新后的配置写回 config.json，供 Runner / Env / test 等模块重新读取
-    with open('config.json', 'w') as f:
-        json.dump(config, f)
+    args.runtime_config = config
     
     # 1. set seed
     set_random_seed(args.seed)
 
     # 2. create training dataset, fetch info
-    exp_pool = pickle.load(open(args.exp_pool_path, 'rb'))
+    with open(args.exp_pool_path, 'rb') as file:
+        exp_pool = pickle.load(file)
 
     exp_dataset = ExperienceDataset(exp_pool, gamma=args.gamma, scale=args.scale, max_length=args.w, sample_step=args.sample_step)
-    exp_dataset_info = Munch(exp_dataset.exp_dataset_info)
+    exp_dataset_info = SimpleNamespace(**exp_dataset.exp_dataset_info)
+    if exp_dataset_info.min_action < 0 or exp_dataset_info.max_action >= BITRATE_LEVELS:
+        raise ValueError(
+            f'experience actions must be in [0, {BITRATE_LEVELS - 1}], got '
+            f'[{exp_dataset_info.min_action}, {exp_dataset_info.max_action}]'
+        )
+    expected_state_dim = config['agent_config']['n_obs']
+    if exp_dataset_info.state_dim != expected_state_dim:
+        raise ValueError(
+            f'experience states have {exp_dataset_info.state_dim} features; '
+            f'config expects {expected_state_dim}'
+        )
+    num_agents = config['env_config']['n_agent']
+    if exp_dataset_info.min_agent_id < 0 or exp_dataset_info.max_agent_id >= num_agents:
+        raise ValueError(
+            f'experience agent ids must be in [0, {num_agents - 1}], got '
+            f'[{exp_dataset_info.min_agent_id}, {exp_dataset_info.max_agent_id}]'
+        )
     print('Experience dataset info:')
     pprint(exp_dataset_info)
     
@@ -218,32 +243,55 @@ def run(args):
     # For data/modules near the output side, we use args.device_out.
     # For data/modules lying in the middle, we use args.device_mid (it can be None). 
     # If args.device == args.device_out == args.device_mid (if not None), everything will be the same as using only one device.
-    plm, *_ = load_plm(args.plm_type, os.path.join(cfg.plm_dir, args.plm_type, args.plm_size), 
-                       device_input_side=args.device, device_output_side=args.device_out, device_middle_side=args.device_mid)
+    plm_path = Path(cfg.plm_dir) / args.plm_type / args.plm_size
+    if not plm_path.is_dir():
+        raise FileNotFoundError(
+            f'pretrained model directory not found: {plm_path}. '
+            'Place the Hugging Face model at that location.'
+        )
+    plm, _, model_config, _ = load_plm(
+        args.plm_type,
+        str(plm_path),
+        device_input_side=args.device,
+        device_output_side=args.device_out,
+        device_middle_side=args.device_mid,
+    )
 
     if args.plm_type != 'llama':
         plm = plm.to(args.device)
     
-    if args.rank != -1:
+    if args.rank > 0:
         plm = peft_model(plm, args.plm_type, rank=args.rank)
 
     # 3.2 create state encoder
     assert args.state_feature_dim is not None, 'please specify state feature dim to create state encoder'
-    state_encoder = UserObsEncoder(embed_dim=args.state_feature_dim)  #############################################
+    state_encoder = UserObsEncoder(
+        n_obs=config['agent_config']['n_obs'],
+        n_action=config['agent_config']['n_action'],
+        embed_dim=args.state_feature_dim,
+    )
     state_encoder = state_encoder.to(args.device)
 
     # 3.3 create rl policy
-    plm_embed_size = cfg.plm_embed_sizes[args.plm_type][args.plm_size]
-    max_ep_len = exp_dataset_info.max_timestep + 1 #config['AR_env_config']['user_active_time']-1
+    plm_embed_size = next(
+        (
+            value
+            for name in ('hidden_size', 'd_model', 'n_embd')
+            if isinstance((value := getattr(model_config, name, None)), int)
+        ),
+        None,
+    )
+    if plm_embed_size is None:
+        raise ValueError('unable to determine the PLM hidden size from its config')
+    max_ep_len = exp_dataset_info.max_timestep
     rl_policy = OfflineRLPolicy(state_feature_dim=args.state_feature_dim, bitrate_levels=BITRATE_LEVELS, state_encoder=state_encoder, plm=plm, plm_embed_size=plm_embed_size, 
                                            max_length=args.w, max_ep_len=max_ep_len, device=args.device, device_out=args.device_out, which_layer=args.which_layer,
-                                           use_pre_r=bool(args.use_pre_r))
+                                           use_pre_r=bool(args.use_pre_r), num_agents=config['env_config']['n_agent'])
 
     # 4. handling directory and path
 
     # extract training experience pool information
-    train_exp_pool_info = args.exp_pool_path.split('/')[-4:-1]
-    train_exp_pool_info = '_all'.join(train_exp_pool_info)
+    train_exp_pool_info = Path(args.exp_pool_path).stem
 
     models_dir = os.path.join(
         cfg.plm_ft_dir,
@@ -281,18 +329,22 @@ def run(args):
                        min_reward=exp_dataset_info.min_reward, 
                        scale=args.scale):
         reward = min(max_reward, max(min_reward, reward))  # bound reward
-        return (reward - min_reward) / (max_reward - min_reward) / scale
+        reward_range = max_reward - min_reward
+        if reward_range == 0:
+            return 0.0
+        return (reward - min_reward) / reward_range / scale
     
-    torch.backends.cudnn.benchmark = True
-
     if args.adapt:
-        if not os.path.exists(checkpoint_dir):
-            os.makedirs(checkpoint_dir)
-        if not os.path.exists(best_model_dir):
-            os.makedirs(best_model_dir)
-        console_log = open(os.path.join(models_dir, f'early_stop_{args.which_layer}_console.log'), 'w')
-        sys.stdout = ConsoleLogger(sys.__stdout__, console_log)
-        adapt(args, rl_policy, exp_dataset, exp_dataset_info, checkpoint_dir, best_model_dir, process_reward)
+        os.makedirs(checkpoint_dir, exist_ok=True)
+        os.makedirs(best_model_dir, exist_ok=True)
+        log_path = os.path.join(models_dir, f'early_stop_{args.which_layer}_console.log')
+        original_stdout = sys.stdout
+        with open(log_path, 'w', encoding='utf-8') as console_log:
+            sys.stdout = ConsoleLogger(original_stdout, console_log)
+            try:
+                adapt(args, rl_policy, exp_dataset, exp_dataset_info, checkpoint_dir, best_model_dir, process_reward)
+            finally:
+                sys.stdout = original_stdout
     if args.test:
         model_dir = select_model_dir_for_testing(args.model_dir, checkpoint_dir, best_model_dir)
         assert os.path.exists(model_dir), f'Model weight dir {model_dir} does not exist.'
@@ -327,7 +379,7 @@ if __name__ == '__main__':
     parser.add_argument('--eval-per-epoch', type=int, default=cfg.eval_per_epoch)
     parser.add_argument('--grad-accum-steps', type=int, default=cfg.grad_accum_steps)
     parser.add_argument('--seed', type=int, default=cfg.seed)
-    parser.add_argument('--scale', type=int, default=cfg.scale)
+    parser.add_argument('--scale', type=float, default=cfg.scale)
     parser.add_argument('--use-pre-r', type=int, default=cfg.use_pre_r, choices=[0, 1], help='是否在训练中引入 pre_rs 输入（1=使用，0=关闭）')
 
     parser.add_argument('--save-checkpoint-per-epoch', type=int, help='saving checkpoint per iteration')
@@ -339,11 +391,47 @@ if __name__ == '__main__':
     parser.add_argument('--model-dir', help='model weight dir for testing')
     parser.add_argument('--ablate-pre-r', action='store_true', help='replace pre_r with a constant during evaluation')
     parser.add_argument('--pre-r-constant', type=float, default=0.0, help='constant value used when pre_r ablation is enabled')
-    parser.add_argument('--device', action='store', dest='device', help='device (cuda or cpu) to run experiment')
+    parser.add_argument(
+        '--device',
+        action='store',
+        dest='device',
+        default='cuda:0' if torch.cuda.is_available() else 'cpu',
+        help='device (cuda or cpu) to run experiment',
+    )
     parser.add_argument('--device-out', action='store', dest='device_out', help='device (cuda or cpu) to place the split of model near the output')
     parser.add_argument('--device-mid', action='store', dest='device_mid', help='device (cuda or cpu) to place the split of model between the input and output')
     
     args = parser.parse_args()
+    if args.rank == 0 or args.rank < -1:
+        parser.error('--rank must be -1 for full fine-tuning or a positive LoRA rank')
+    if not args.adapt and not args.test:
+        parser.error('select at least one operation: --adapt and/or --test')
+    if args.w <= 0:
+        parser.error('--w must be positive')
+    if args.state_feature_dim <= 0:
+        parser.error('--state-feature-dim must be positive')
+    if args.sample_step is not None and args.sample_step <= 0:
+        parser.error('--sample-step must be positive')
+    if args.scale <= 0:
+        parser.error('--scale must be positive')
+    if not 0 < args.gamma <= 1:
+        parser.error('--gamma must be in (0, 1]')
+    if args.lr <= 0:
+        parser.error('--lr must be positive')
+    if args.weight_decay < 0:
+        parser.error('--weight-decay cannot be negative')
+    if args.target_return_scale <= 0:
+        parser.error('--target-return-scale must be positive')
+    if args.penalty < 0:
+        parser.error('--penalty cannot be negative')
+    if args.warmup_steps < 0:
+        parser.error('--warmup-steps cannot be negative')
+    if args.num_epochs <= 0:
+        parser.error('--num-epochs must be positive')
+    if args.eval_per_epoch <= 0:
+        parser.error('--eval-per-epoch must be positive')
+    if args.grad_accum_steps <= 0:
+        parser.error('--grad-accum-steps must be positive')
 
     # >>> for debug <<<
     # args.exp_pool_path = 'artifacts/exp_pools/exp_pool.pkl'
@@ -366,7 +454,7 @@ if __name__ == '__main__':
     # >>> if you want to use your own experience pool, add arguments '--exp-pool-path your_exp_pool_path' <<<
     # >>> if you want to use your own trace dataset, add arguments '--trace your_trace --trace-num number_of_traces --fixed-order (if you want to iterate over all traces in a fixed sequential order)' <<<
     # >>> if you want to use your own video dataset, add arguments '--video your_video'<<<
-    # >>> if you want to enable early stopping, add arguments '--which-layer your_stopping_layer (can be negative)', you may refer to PLM_LAYER_SIZES for the sizes of each plm's hidden layers <<<
+    # >>> to enable early exit, pass '--which-layer your_stopping_layer' (Python-style negative indices are supported) <<<
 
 
     if args.device_out is None:  
@@ -374,7 +462,8 @@ if __name__ == '__main__':
     
     if args.save_checkpoint_per_epoch is None:
         args.save_checkpoint_per_epoch = args.eval_per_epoch
-    assert args.save_checkpoint_per_epoch <= args.num_epochs
+    if not 0 < args.save_checkpoint_per_epoch <= args.num_epochs:
+        parser.error('--save-checkpoint-per-epoch must be in [1, num_epochs]')
 
     print('Arguments:')
     pprint(args)

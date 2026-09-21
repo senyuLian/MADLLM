@@ -1,0 +1,97 @@
+from types import SimpleNamespace
+
+import torch
+from peft import get_peft_model_state_dict
+from transformers import GPT2Config
+
+from plm_special.models.gpt2 import GPT2Model
+from plm_special.models.low_rank import peft_model
+from plm_special.models.rl_policy import OfflineRLPolicy
+from plm_special.models.state_encoder import UserObsEncoder
+from run_plm import load_model, save_model
+
+
+def _policy(max_ep_len, rank=2):
+    config = GPT2Config(
+        vocab_size=32,
+        n_positions=32,
+        n_embd=8,
+        n_layer=1,
+        n_head=2,
+    )
+    plm = GPT2Model(config)
+    if rank > 0:
+        plm = peft_model(plm, 'gpt2', rank=rank)
+    return OfflineRLPolicy(
+        state_feature_dim=2,
+        bitrate_levels=16,
+        state_encoder=UserObsEncoder(n_obs=24, n_action=16, embed_dim=2),
+        plm=plm,
+        plm_embed_size=8,
+        max_length=1,
+        max_ep_len=max_ep_len,
+        device='cpu',
+    )
+
+
+def test_lora_checkpoint_loads_existing_adapter_and_resizes_timestep(tmp_path):
+    args = SimpleNamespace(rank=2)
+    torch.manual_seed(7)
+    source = _policy(max_ep_len=2)
+    with torch.no_grad():
+        source.action_head.weight.fill_(0.25)
+        source.action_head.bias.fill_(-0.5)
+        for name, parameter in source.plm.named_parameters():
+            if 'lora_' in name:
+                parameter.fill_(0.125)
+
+    expected_adapter = {
+        key: value.detach().clone()
+        for key, value in get_peft_model_state_dict(source.plm).items()
+    }
+    save_model(args, source, tmp_path)
+
+    torch.manual_seed(7)
+    restored = _policy(max_ep_len=5)
+    load_model(args, restored, tmp_path)
+
+    assert restored.embed_timestep.num_embeddings == 3
+    assert torch.equal(restored.action_head.weight, source.action_head.weight)
+    assert torch.equal(restored.action_head.bias, source.action_head.bias)
+    actual_adapter = get_peft_model_state_dict(restored.plm)
+    for key, expected in expected_adapter.items():
+        assert torch.equal(actual_adapter[key], expected)
+
+
+def test_tiny_lora_policy_supports_forward_and_backward():
+    model = _policy(max_ep_len=2)
+    predictions = model(
+        agent_ids=torch.zeros(1, 1, 1),
+        pre_rs=torch.zeros(1, 1, 1),
+        states=torch.zeros(1, 1, 24),
+        actions=torch.zeros(1, 1, 1),
+        returns=torch.zeros(1, 1, 1),
+        timesteps=torch.zeros(1, 1, dtype=torch.long),
+    )
+
+    assert predictions.shape == (1, 1, 16)
+    predictions.sum().backward()
+    assert any(
+        parameter.grad is not None
+        for name, parameter in model.plm.named_parameters()
+        if 'lora_' in name
+    )
+
+
+def test_full_checkpoint_resizes_timestep_embedding(tmp_path):
+    args = SimpleNamespace(rank=-1)
+    source = _policy(max_ep_len=2, rank=-1)
+    with torch.no_grad():
+        source.action_head.weight.fill_(0.75)
+    save_model(args, source, tmp_path)
+
+    restored = _policy(max_ep_len=5, rank=-1)
+    load_model(args, restored, tmp_path)
+
+    assert restored.embed_timestep.num_embeddings == 3
+    assert torch.equal(restored.action_head.weight, source.action_head.weight)

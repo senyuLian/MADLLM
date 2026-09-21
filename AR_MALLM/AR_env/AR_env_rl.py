@@ -340,8 +340,12 @@ class Env(object):
                 users_t_qos[qos_info[5]][qos_info[0]] += qos_info[1]
         r = np.zeros(self.max_t_ep)
         for i in range(self.max_t_ep):
-            r1 = np.sum(users_t_qos[i]) if not self.normalize_r_flag else np.sum(users_t_qos[i]) / np.sum(self.user_active_flag[i])
-            r2 = np.std(users_t_qos[i]) if len(users_t_qos[i]) > 1 else 0 #############此地方做了修改
+            active_mask = self.user_active_flag[i].astype(bool)
+            active_qos = users_t_qos[i][active_mask]
+            if active_qos.size == 0:
+                continue
+            r1 = np.sum(active_qos) if not self.normalize_r_flag else np.mean(active_qos)
+            r2 = np.std(active_qos) if active_qos.size > 1 else 0
             r[i] = r1 - self.penalty * r2
         return r
     
@@ -349,8 +353,7 @@ class Env(object):
         """
         返回某个时间步 t_ep 的全局 reward(根据 get_all_reward() 计算)
         """
-        all_reward = self.get_all_reward()  # 获取整个 episode 的 reward 序列
-        return all_reward[t_ep]
+        return self.get_current_reward(t_ep)
 
     # 获取指定 step 产生请求的每个用户reward
     # 独立训练的 RL 无法得到别的用户的请求信息, 只追求自身qos更大
@@ -377,8 +380,12 @@ class Env(object):
                 users_current_qos[qos_info[0]] += qos_info[1]
         
         # 计算公平性reward
-        r1 = np.sum(users_current_qos) if not self.normalize_r_flag else np.sum(users_current_qos) / np.sum(self.user_active_flag[t_ep])    
-        r2 = np.std(users_current_qos) if len(users_current_qos) > 1 else 0
+        active_mask = self.user_active_flag[t_ep].astype(bool)
+        active_qos = users_current_qos[active_mask]
+        if active_qos.size == 0:
+            return 0.0
+        r1 = np.sum(active_qos) if not self.normalize_r_flag else np.mean(active_qos)
+        r2 = np.std(active_qos) if active_qos.size > 1 else 0
         
         current_reward = r1 - self.penalty * r2
         return current_reward

@@ -1,12 +1,17 @@
-import os
-class Config:
-    _base_dir = '' if 'AR_MALLM' in os.getcwd() else 'AR_MALLM/'
+from pathlib import Path
 
-    artifacts_dir = _base_dir + 'artifacts/'
-    results_dir = artifacts_dir + 'results/'
-    exp_pools_dir = artifacts_dir + 'exp_pools/'
+
+class Config:
+    _module_dir = Path(__file__).resolve().parent
+    _repo_dir = _module_dir.parent
+
+    artifacts_dir = str(_module_dir / 'artifacts')
+    results_dir = str(_module_dir / 'artifacts' / 'results')
+    exp_pools_dir = str(_module_dir / 'artifacts' / 'exp_pools')
     # 默认的经验池路径
-    default_exp_pool_path = exp_pools_dir + 'AR_exp_pool_coma_90_0std_dta_2000.pkl'
+    default_exp_pool_path = str(
+        Path(exp_pools_dir) / 'AR_exp_pool_coma_90_0std_dta_2000.pkl'
+    )
 
     # --- 训练超参数 (Training Hyper-parameters) ---
     lr = 1e-4
@@ -22,17 +27,19 @@ class Config:
     scale = 1000          # 奖励缩放
     context_window = 20   # 即原代码中的 'w'
     state_feature_dim = 256
-    target_return_scale = 1000
+    # Keep evaluation returns on the same scale as training RTG values.
+    # Values > 1 intentionally request performance above the dataset maximum.
+    target_return_scale = 1.0
     penalty = 0.5       # 环境惩罚项系数
     sample_step = None       # 经验采样步长###
     use_pre_r = 1            # 训练时是否引入 pre_rs 输入
 
     # plm special
-    plm_types = ['gpt2', 'llama', 'llava', 't5-lm', 'opt', 'mistral']
+    plm_types = ['gpt2', 'llama', 't5-lm', 'opt', 'mistral']
     plm_sizes = ['xxs', 'xs', 'small', 'base', 'large', 'xl', 'xxl']  # note that the actual size of plm is dependent on the type of plm. 
                                                          # for example, for llama, 'base' is 7b, while for gpt2, 'base' is 340M. you can specify it yourself.
-    plm_dir = _base_dir + ('../../downloaded_plms' if 'AR_NetLLM' in _base_dir else '../downloaded_plms')
-    plm_ft_dir = _base_dir + 'data/ft_plms'
+    plm_dir = str(_repo_dir / 'downloaded_plms')
+    plm_ft_dir = str(_module_dir / 'data' / 'ft_plms')
     plm_embed_sizes = {
         'gpt2': {
             'base': 1024,
@@ -48,9 +55,6 @@ class Config:
             'small': 512,
             'large': 4096,
             'xl': 2048,
-        },
-        'llava': {
-            'base': 4096,
         },
         'mistral': {
             'base': 4096,
@@ -78,9 +82,6 @@ class Config:
             'small': 6,
             'large': 24,
             'xl': 24
-        },
-        'llava': {
-            'base': 32,
         },
         'mistral': {
             'base': 32,

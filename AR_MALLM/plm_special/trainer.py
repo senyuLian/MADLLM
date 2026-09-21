@@ -2,7 +2,7 @@ import numpy as np
 import torch
 import time
 
-from munch import Munch  # 将字典转为 Munch
+from types import SimpleNamespace
 from torch.utils.data import DataLoader
 
 from plm_special.utils.utils import process_batch
@@ -10,6 +10,8 @@ from plm_special.utils.utils import process_batch
 
 class Trainer:
     def __init__(self, args, model, optimizer, exp_dataset, loss_fn, device, batch_size=1, grad_accum_steps=1, lr_scheduler=None):
+        if grad_accum_steps <= 0:
+            raise ValueError('grad_accum_steps must be positive')
         self.args = args
         self.model = model
         self.optimizer = optimizer
@@ -20,8 +22,13 @@ class Trainer:
         self.grad_accum_steps = grad_accum_steps
         self.lr_scheduler = lr_scheduler
         
-        self.exp_dataset_info = Munch(exp_dataset.exp_dataset_info)
-        self.dataloader = DataLoader(exp_dataset, batch_size, shuffle=True, pin_memory=True)
+        self.exp_dataset_info = SimpleNamespace(**exp_dataset.exp_dataset_info)
+        self.dataloader = DataLoader(
+            exp_dataset,
+            batch_size,
+            shuffle=True,
+            pin_memory=torch.cuda.is_available(),
+        )
 
     def train_epoch(self, report_loss_per_steps=100):
         train_losses = []
@@ -31,14 +38,15 @@ class Trainer:
         dataset_size = len(self.dataloader)
 
         self.model.train()
+        self.optimizer.zero_grad(set_to_none=True)
         for step, batch in enumerate(self.dataloader):
             train_loss = self.train_step(batch)
             train_losses.append(train_loss.item())
 
             # perform gradient accumulation update
-            train_loss = train_loss / self.grad_accum_steps
-            train_loss.backward()
-            torch.nn.utils.clip_grad_norm_(self.model.parameters(), .25)
+            group_start = (step // self.grad_accum_steps) * self.grad_accum_steps
+            group_size = min(self.grad_accum_steps, dataset_size - group_start)
+            (train_loss / group_size).backward()
             if ((step + 1) % self.grad_accum_steps == 0) or (step + 1 == dataset_size):
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), .25)
                 self.optimizer.step()
@@ -62,5 +70,5 @@ class Trainer:
 
         actions_pred = self.model(agent_ids, pre_rs, states, actions, returns, timesteps)
         actions_pred = actions_pred.permute(0, 2, 1)
-        loss = self.loss_fn(actions_pred, labels)
+        loss = self.loss_fn(actions_pred, labels.to(actions_pred.device))
         return loss

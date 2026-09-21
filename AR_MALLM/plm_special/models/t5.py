@@ -4,10 +4,7 @@ import copy
 import warnings
 import torch
 import torch.nn as nn
-import torch.utils.checkpoint
-from torch.utils.checkpoint import checkpoint
 from transformers.models.t5.modeling_t5 import T5PreTrainedModel, T5Stack, T5Config
-from transformers.modeling_outputs import BaseModelOutputWithPastAndCrossAttentions
 from transformers.utils import add_start_docstrings, logging
 from transformers.utils.model_parallel_utils import get_device_map, assert_device_map
 from transformers.modeling_outputs import BaseModelOutput, Seq2SeqModelOutput

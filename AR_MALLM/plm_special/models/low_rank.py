@@ -1,14 +1,14 @@
 import torch
-import torch.nn as nn
-from peft import LoraConfig, get_peft_model, TaskType, get_peft_model_state_dict
+from peft import LoraConfig, TaskType, get_peft_model, set_peft_model_state_dict
+from peft.utils.save_and_load import load_peft_weights
 
 
 TARGET_MODULES = {
     'llama': ["q_proj", "v_proj"],
-    'llava': ["q_proj", "v_proj"],
     'mistral': ["q_proj", "v_proj"],
     'opt': ["q_proj", "v_proj"],
-    'gpt2': ["q_proj", "v_proj"],
+    # GPT-2 uses one fused Conv1D projection for query/key/value.
+    'gpt2': ["c_attn"],
     't5-lm': ["q", "v"]
 }
 
@@ -27,6 +27,8 @@ def print_trainable_parameters(model):
 
 
 def peft_model(plm, plm_type, rank, print_trainable=False, task_type=TaskType.FEATURE_EXTRACTION):
+    if rank <= 0:
+        raise ValueError('LoRA rank must be a positive integer')
     for param in plm.parameters():
         param.requires_grad = False
         if param.ndim == 1:
@@ -35,22 +37,28 @@ def peft_model(plm, plm_type, rank, print_trainable=False, task_type=TaskType.FE
     plm.gradient_checkpointing_enable()
     plm.enable_input_require_grads()
 
-    class CastOutputToFloat(nn.Sequential):
-        def forward(self, x):
-            return super().forward(x).to(torch.float32)
-
     config = LoraConfig(
         r=rank,
         lora_alpha=32,
         target_modules=TARGET_MODULES[plm_type],
         lora_dropout=0.05,
         bias="none",
-        task_type=task_type
+        task_type=task_type,
+        fan_in_fan_out=plm_type == 'gpt2',
     )
 
     model = get_peft_model(plm, config)
-    model.from_pretrained
     if print_trainable:
         print_trainable_parameters(model)
     return model
+
+
+def load_peft_adapter(model, model_dir, adapter_name='default'):
+    """Load weights into an adapter that already exists on ``model``."""
+    adapter_state = load_peft_weights(model_dir, device='cpu')
+    return set_peft_model_state_dict(
+        model,
+        adapter_state,
+        adapter_name=adapter_name,
+    )
 

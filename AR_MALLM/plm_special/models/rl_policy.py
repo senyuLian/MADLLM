@@ -5,9 +5,20 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from collections import deque
-    
 
-INF = 1e5
+
+def _model_context_limit(plm):
+    """Return the PLM token limit when the model exposes one."""
+    configs = [getattr(plm, 'config', None)]
+    if hasattr(plm, 'get_base_model'):
+        configs.append(getattr(plm.get_base_model(), 'config', None))
+
+    for config in configs:
+        for name in ('max_position_embeddings', 'n_positions', 'max_seq_len', 'seq_length'):
+            value = getattr(config, name, None) if config is not None else None
+            if isinstance(value, int) and value > 0:
+                return value
+    return None
 
 
 class OfflineRLPolicy(nn.Module):
@@ -25,21 +36,26 @@ class OfflineRLPolicy(nn.Module):
             residual=False, 
             which_layer=-1,  # for early stopping: specify which layer to stop
             use_pre_r=True,
+            num_agents=5,
             **kwargs
     ):
         super().__init__()
         
         if device_out is None:
             device_out = device
-        
+        if num_agents <= 0:
+            raise ValueError('num_agents must be positive')
+        if max_length is not None and max_length <= 0:
+            raise ValueError('max_length must be positive when provided')
 
-        self.num_agents = 5  #################################
+        self.num_agents = num_agents
         self.max_ep_len = max_ep_len
         self.bitrate_levels = bitrate_levels
         self.max_length = max_length
 
         self.plm = plm
         self.plm_embed_size = plm_embed_size
+        self.max_context_tokens = _model_context_limit(plm)
         self.use_pre_r = use_pre_r
 
         # =========== multimodal encoder (start) ===========
@@ -67,17 +83,14 @@ class OfflineRLPolicy(nn.Module):
         self.embed_ln = nn.LayerNorm(plm_embed_size).to(device) #层归一化
         # =========== multimodal encoder (end) ===========
     
-        self.action_head = nn.Linear(plm_embed_size, bitrate_levels).to(device)
+        self.action_head = nn.Linear(plm_embed_size, bitrate_levels).to(device_out)
 
         self.device = device
         self.device_out = device_out
 
-        # the following are used for evaluation ###########################
-        self.states_dq_list = [deque([torch.zeros((1, 0, plm_embed_size), device=device)], maxlen=max_length) for _ in range(self.num_agents)]
-        self.agent_ids_dq_list = [deque([torch.zeros((1, 0, plm_embed_size), device=device)], maxlen=max_length) for _ in range(self.num_agents)]
-        self.pre_rs_dq_list = [deque([torch.zeros((1, 0, plm_embed_size), device=device)], maxlen=max_length) for _ in range(self.num_agents)]
-        self.returns_dq_list = [deque([torch.zeros((1, 0, plm_embed_size), device=device)], maxlen=max_length) for _ in range(self.num_agents)]
-        self.actions_dq_list = [deque([torch.zeros((1, 0, plm_embed_size), device=device)], maxlen=max_length) for _ in range(self.num_agents)]
+        # Evaluation must use the same globally interleaved multi-agent
+        # history as training. Each deque item is one complete transition.
+        self.history_dq = deque(maxlen=max_length)
 
         self.residual = residual
         self.which_layer = which_layer
@@ -123,7 +136,9 @@ class OfflineRLPolicy(nn.Module):
             pre_r_embeddings = torch.zeros_like(agent_id_embeddings)
         action_embeddings = self.embed_action(actions)
         returns_embeddings = self.embed_return(returns)
-        time_embeddings = self.embed_timestep(timesteps).squeeze()
+        # Keep the (batch, sequence, embedding) dimensions even for a one-step
+        # sequence. A bare squeeze() collapses valid dimensions when length == 1.
+        time_embeddings = self.embed_timestep(timesteps.long())
 
         agent_id_embeddings = agent_id_embeddings + time_embeddings
         pre_r_embeddings = pre_r_embeddings + time_embeddings
@@ -148,99 +163,103 @@ class OfflineRLPolicy(nn.Module):
         
         
 
-        # Step 3: stack returns, state features, actions embeddings
-        stacked_inputs = []
-        num_feature_blocks = 2 + int(self.use_pre_r) + 9 + 1
-        action_embed_positions = np.zeros(returns_embeddings.shape[1], dtype=np.int64) #序列长度
-        
-        for i in range(returns_embeddings.shape[1]):
-            feature_blocks = [
-                returns_embeddings[0, i:i+1],
-                agent_id_embeddings[0, i:i+1],
-            ]
-            if self.use_pre_r:
-                feature_blocks.append(pre_r_embeddings[0, i:i+1])
-            feature_blocks.extend([
-                delay_emb[0, i:i+1],
-                throughput_emb[0, i:i+1],
-                loss_emb[0, i:i+1],
-                jitter_emb[0, i:i+1],
-                buffer_emb[0, i:i+1],
-                playtime_emb[0, i:i+1],
-                action_feat_emb[0, i:i+1],
-                band1_emb[0, i:i+1],
-                band2_emb[0, i:i+1],
-                action_embeddings[0, i:i+1]
-            ])
-            stacked_input = torch.cat(tuple(feature_blocks), dim=0)
-            stacked_inputs.append(stacked_input)
-            action_embed_positions[i] = (i + 1) * num_feature_blocks
-        
-        stacked_inputs = torch.cat(stacked_inputs, dim=0).unsqueeze(0) # 合并多个时间步
-        stacked_inputs = stacked_inputs[:, -self.plm_embed_size:, :] # 截断到plm_embed_size此处
-        stacked_inputs_ln = self.embed_ln(stacked_inputs) # 归一化均值为0，方差为1
+        # Step 3: stack each transition's typed feature tokens. plm_embed_size is
+        # the hidden width, not the context length, so it must never be used to
+        # truncate the token sequence.
+        feature_blocks = [returns_embeddings, agent_id_embeddings]
+        if self.use_pre_r:
+            feature_blocks.append(pre_r_embeddings)
+        feature_blocks.extend([
+            delay_emb,
+            throughput_emb,
+            loss_emb,
+            jitter_emb,
+            buffer_emb,
+            playtime_emb,
+            action_feat_emb,
+            band1_emb,
+            band2_emb,
+            action_embeddings,
+        ])
+        num_feature_blocks = len(feature_blocks)
+        batch_size, sequence_length = returns_embeddings.shape[:2]
+        stacked_inputs = torch.stack(feature_blocks, dim=2).reshape(
+            batch_size,
+            sequence_length * num_feature_blocks,
+            self.plm_embed_size,
+        )
+        if self.max_context_tokens is not None and stacked_inputs.shape[1] > self.max_context_tokens:
+            raise ValueError(
+                f'Encoded sequence has {stacked_inputs.shape[1]} tokens, but the PLM '
+                f'accepts at most {self.max_context_tokens}. Reduce the context window.'
+            )
+        stacked_inputs_ln = self.embed_ln(stacked_inputs)
 
         # Step 4: feed to PLM
         if attention_mask is None:
-            attention_mask = torch.ones((stacked_inputs_ln.shape[0], stacked_inputs_ln.shape[1]),  #批大小和序列长度
-                                      dtype=torch.long, device=self.device)
+            attention_mask = torch.ones(
+                (stacked_inputs_ln.shape[0], stacked_inputs_ln.shape[1]),
+                dtype=torch.long,
+                device=stacked_inputs_ln.device,
+            )
+        else:
+            attention_mask = attention_mask.to(stacked_inputs_ln.device)
+            if attention_mask.shape[1] == sequence_length:
+                attention_mask = attention_mask.repeat_interleave(num_feature_blocks, dim=1)
+            elif attention_mask.shape[1] != stacked_inputs_ln.shape[1]:
+                raise ValueError('attention_mask must cover transitions or encoded feature tokens')
 
         transformer_outputs = self.plm(
             inputs_embeds=stacked_inputs_ln,
             attention_mask=attention_mask,
+            use_cache=False,
             output_hidden_states=True,
             stop_layer_idx=self.which_layer,
         )
         logits = transformer_outputs['last_hidden_state']
         if self.residual:
-            logits = logits + stacked_inputs_ln
+            logits = logits + stacked_inputs_ln.to(logits.device)
 
         # Step 5: predict actions
-        logits_used = logits[:, action_embed_positions - 2]  # -1 because we have 1 return + 9 features # 提取动作位置的隐藏状态
+        action_embed_positions = torch.arange(
+            num_feature_blocks - 2,
+            stacked_inputs_ln.shape[1],
+            num_feature_blocks,
+            device=logits.device,
+        )
+        logits_used = logits.index_select(1, action_embed_positions)
         action_pred = self.action_head(logits_used)
 
         return action_pred
 
-    def sample(self, agent_id, pre_r, state, target_return, timestep, **kwargs): #############################
+    def sample(
+        self,
+        agent_id,
+        pre_r,
+        state,
+        target_return,
+        timestep,
+        forced_action=None,
+        **kwargs,
+    ):
 
         # 确保agent_id在有效范围内
         if agent_id < 0 or agent_id >= self.num_agents:
             raise ValueError(f"agent_id must be between 0 and {self.num_agents-1}, got {agent_id}")
 
-        # 获取指定参与者的历史队列
-        returns_dq = self.returns_dq_list[agent_id]
-        agent_ids_dq = self.agent_ids_dq_list[agent_id]
-        pre_rs_dq = self.pre_rs_dq_list[agent_id]
-        states_dq = self.states_dq_list[agent_id]
-        actions_dq = self.actions_dq_list[agent_id]
-
-        # Step 1: stack previous state, action, return features
-        prev_stacked_inputs = []
-        for i in range(len(states_dq)):
-            prev_return_embeddings = returns_dq[i]
-            prev_agent_id_embeddings = agent_ids_dq[i]
-            prev_state_embeddings = states_dq[i]
-            prev_action_embeddings = actions_dq[i]
-            prev_feature_blocks = [prev_return_embeddings, prev_agent_id_embeddings]
-            if self.use_pre_r:
-                prev_feature_blocks.append(pre_rs_dq[i])
-            prev_feature_blocks.extend([prev_state_embeddings, prev_action_embeddings])
-            prev_stacked_inputs.append(torch.cat(tuple(prev_feature_blocks), dim=1))
-        prev_stacked_inputs = torch.cat(prev_stacked_inputs, dim=1)
-
-        # Step 2: process target return and timesteps
+        # Step 1: process target return and timestep
         target_return = torch.as_tensor(target_return, dtype=torch.float32, device=self.device).reshape(1, 1, 1)
-        timestep = torch.as_tensor(timestep, dtype=torch.int32, device=self.device).reshape(1, 1)
+        timestep = torch.as_tensor(timestep, dtype=torch.long, device=self.device).reshape(1, 1)
 
         return_embeddings = self.embed_return(target_return)
         time_embeddings = self.embed_timestep(timestep)
         return_embeddings = return_embeddings + time_embeddings
 
-        # Step 3: process state using UserObsEncoder
+        # Step 2: process state using UserObsEncoder
         state = state.to(self.device)
         state_features = self.state_encoder(state)
-        
-            # Embed each feature separately and add time embeddings
+
+        # Embed each feature separately and add time embeddings
         agent_id_tensor = torch.as_tensor([agent_id], dtype=torch.float32, device=self.device).reshape(1, 1, 1)
         agent_id_embeddings = self.embed_agent_id(agent_id_tensor) + time_embeddings
         if self.use_pre_r:
@@ -258,85 +277,83 @@ class OfflineRLPolicy(nn.Module):
         action_feat_emb = self.embed_action_feat(state_features[6]) + time_embeddings
         band1_emb = self.embed_band1(state_features[7]) + time_embeddings
         band2_emb = self.embed_band2(state_features[8]) + time_embeddings
-            # Concatenate all state embeddings
+        # Concatenate all state embeddings
         state_embeddings = torch.cat([
             delay_emb, throughput_emb, loss_emb, jitter_emb, 
             buffer_emb, playtime_emb, action_feat_emb, 
             band1_emb, band2_emb
         ], dim=1)
 
-        # Step 4: stack return, state and previous embeddings
+        # Step 3: append the current, action-free transition to complete
+        # historical transitions. Earlier agents chosen at the same global
+        # timestep are intentionally visible to later agents.
         current_feature_blocks = [return_embeddings, agent_id_embeddings]
         if self.use_pre_r:
             current_feature_blocks.append(pre_r_embeddings)
         current_feature_blocks.append(state_embeddings)
-        stacked_inputs = torch.cat(tuple(current_feature_blocks), dim=1)
-        stacked_inputs = torch.cat((prev_stacked_inputs, stacked_inputs), dim=1)
-        stacked_inputs = stacked_inputs[:, -self.plm_embed_size:, :]
+        current_inputs = torch.cat(tuple(current_feature_blocks), dim=1)
+
+        history = list(self.history_dq)
+        if self.max_context_tokens is not None:
+            if current_inputs.shape[1] > self.max_context_tokens:
+                raise ValueError('The current transition alone exceeds the PLM context limit')
+            token_budget = self.max_context_tokens - current_inputs.shape[1]
+            kept_history = []
+            for transition in reversed(history):
+                if transition.shape[1] > token_budget:
+                    break
+                kept_history.append(transition)
+                token_budget -= transition.shape[1]
+            history = list(reversed(kept_history))
+
+        stacked_inputs = torch.cat((*history, current_inputs), dim=1)
         stacked_inputs_ln = self.embed_ln(stacked_inputs)
 
         attention_mask = torch.ones((stacked_inputs_ln.shape[0], stacked_inputs_ln.shape[1]), 
-                                dtype=torch.long, device=self.device)
+                                dtype=torch.long, device=stacked_inputs_ln.device)
 
         transformer_outputs = self.plm(
             inputs_embeds=stacked_inputs_ln,
             attention_mask=attention_mask,
+            use_cache=False,
             output_hidden_states=True,
             stop_layer_idx=self.which_layer,
         )
         logits = transformer_outputs['last_hidden_state']
         if self.residual:
-            logits = logits + stacked_inputs_ln
+            logits = logits + stacked_inputs_ln.to(logits.device)
 
-        # Step 5: predict the bitrate for next chunk
+        # Step 4: predict the bitrate for next chunk
         logits_used = logits[:, -1:]
         action_pred = self.action_head(logits_used)
         action_pred = action_pred.reshape(-1)
-        bitrate, _ = self._sample(action_pred)
+        if forced_action is None:
+            bitrate, _ = self._sample(action_pred)
+        else:
+            bitrate = int(forced_action)
+            if not 0 <= bitrate < self.bitrate_levels:
+                raise ValueError(
+                    f'forced_action must be in [0, {self.bitrate_levels - 1}], got {bitrate}'
+                )
 
         # compute action embeddings 
         action_tensor = torch.zeros(1, 1, 1, dtype=torch.float32, device=self.device)
         action_tensor[..., 0] = (bitrate + 1) / self.bitrate_levels
         action_embeddings = self.embed_action(action_tensor) + time_embeddings
         
-        # update deques
-        self.returns_dq_list[agent_id].append(return_embeddings)
-        self.agent_ids_dq_list[agent_id].append(agent_id_embeddings)
-        self.pre_rs_dq_list[agent_id].append(pre_r_embeddings)
-        self.states_dq_list[agent_id].append(state_embeddings) 
-        self.actions_dq_list[agent_id].append(action_embeddings)
+        transition_blocks = [return_embeddings, agent_id_embeddings]
+        if self.use_pre_r:
+            transition_blocks.append(pre_r_embeddings)
+        transition_blocks.extend([state_embeddings, action_embeddings])
+        self.history_dq.append(torch.cat(transition_blocks, dim=1).detach())
 
         return bitrate
     
-    # def clear_dq(self):
-    #     self.agent_ids_dq.clear()
-    #     self.pre_rs_dq.clear()
-    #     self.states_dq.clear()
-    #     self.actions_dq.clear()
-    #     self.returns_dq.clear()
-
-    #     self.agent_ids_dq.append(torch.zeros((1, 0, self.plm_embed_size), device=self.device))
-    #     self.pre_rs_dq.append(torch.zeros((1, 0, self.plm_embed_size), device=self.device))
-    #     self.states_dq.append(torch.zeros((1, 0, self.plm_embed_size), device=self.device))
-    #     self.actions_dq.append(torch.zeros((1, 0, self.plm_embed_size), device=self.device))
-    #     self.returns_dq.append(torch.zeros((1, 0, self.plm_embed_size), device=self.device))
-
     def clear_dq(self):
-        for i in range(self.num_agents):
-            self.agent_ids_dq_list[i].clear()
-            self.pre_rs_dq_list[i].clear()
-            self.states_dq_list[i].clear()
-            self.actions_dq_list[i].clear()
-            self.returns_dq_list[i].clear()
-
-            self.agent_ids_dq_list[i].append(torch.zeros((1, 0, self.plm_embed_size), device=self.device))
-            self.pre_rs_dq_list[i].append(torch.zeros((1, 0, self.plm_embed_size), device=self.device))
-            self.states_dq_list[i].append(torch.zeros((1, 0, self.plm_embed_size), device=self.device))
-            self.actions_dq_list[i].append(torch.zeros((1, 0, self.plm_embed_size), device=self.device))
-            self.returns_dq_list[i].append(torch.zeros((1, 0, self.plm_embed_size), device=self.device))
+        self.history_dq.clear()
 
     def _sample(self, logits):
-        pi = F.softmax(logits.detach(), 0).cpu().numpy() ############
+        pi = F.softmax(logits.detach(), dim=-1).cpu().numpy()
         idx = random.choices(np.arange(pi.size), pi)[0]
         lgprob = np.log(pi[idx])
         return idx, lgprob

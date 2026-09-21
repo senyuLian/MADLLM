@@ -6,8 +6,8 @@ from plm_special.utils.utils import set_random_seed
 from AR_env.AR_env_rl import Env
 
 class test_on_env:
-    def __init__(self):
-        self.config = get_config('config')
+    def __init__(self, config=None):
+        self.config = config if config is not None else get_config('config')
         self.t_env = 0
         self.t_ep = 0
         self.t_ep_max = self.config['RL_config']['max_seq_length']
@@ -32,7 +32,6 @@ class test_on_env:
 
         # [修改点]: 将整个执行和后续计算推入 no_grad() 块中
         with torch.no_grad():
-            timesteps = [0] * self.env.max_user_num
             episodes_return, episodes_len = 0, 0
             
             set_random_seed(args.seed)
@@ -42,7 +41,7 @@ class test_on_env:
                 if self.t_ep >= self.t_ep_max:  # 超过最大步数则终止
                     break
 
-                print(self.t_ep,timesteps)
+                print(self.t_ep)
                 self.env.start()
                 for i in range(self.env.max_user_num):
                     if self.env.Users[i].active_flag and self.t_ep < self.t_ep_max:
@@ -52,7 +51,7 @@ class test_on_env:
                     if self.t_ep > 0: # 跳过初始状态
                         reward = self.env.get_current_reward(self.t_ep-1)   #所有活跃用户该时刻内的qos均值-公平性惩罚值
                         reward = process_reward_fn(reward)
-                        target_return -= reward
+                        target_return = (target_return - reward) / args.gamma
                         episodes_return += reward
                         episodes_len += 1
                 #############
@@ -73,13 +72,24 @@ class test_on_env:
                         pre_r = self.env.get_tp_pre_add_r(self.t_ep - 1, user_id) if self.t_ep > 0 else 0
                         if getattr(args, 'ablate_pre_r', False):
                             pre_r = args.pre_r_constant
-                        user_action = model.sample(user_id, pre_r, user_obs, target_return, timesteps[user_id])
-                        timesteps[user_id] += 1
+                        user_action = model.sample(user_id, pre_r, user_obs, target_return, self.t_ep)
                         actions[0][user_id] = user_action
                     ##########################
 
-                    for user_id in self.env.newest_arrive_user: #处理新到达的用户
-                        actions[0][user_id] = self.config['AR_env_config']['init_actions'][user_id]
+                    for user_id in list(self.env.newest_arrive_user): #处理新到达的用户
+                        initial_action = self.config['AR_env_config']['init_actions'][user_id]
+                        pre_r = self.env.get_tp_pre_add_r(self.t_ep - 1, user_id) if self.t_ep > 0 else 0
+                        if getattr(args, 'ablate_pre_r', False):
+                            pre_r = args.pre_r_constant
+                        user_obs = obs[user_id].float().unsqueeze(0).unsqueeze(0)
+                        actions[0][user_id] = model.sample(
+                            user_id,
+                            pre_r,
+                            user_obs,
+                            target_return,
+                            self.t_ep,
+                            forced_action=initial_action,
+                        )
                         if (self.env.sys_time - update_time) in self.env.stage_time:
                             self.env.newest_arrive_user.remove(user_id)
 
@@ -107,8 +117,7 @@ class test_on_env:
                         pre_r = self.env.get_tp_pre_add_r(self.t_ep - 1, user_id) if self.t_ep > 0 else 0
                         if getattr(args, 'ablate_pre_r', False):
                             pre_r = args.pre_r_constant
-                        user_action = model.sample(user_id, pre_r, user_obs, target_return, timesteps[user_id])
-                        timesteps[user_id] += 1
+                        user_action = model.sample(user_id, pre_r, user_obs, target_return, self.t_ep)
                         actions[0][user_id] = user_action
                     ##########################
 
