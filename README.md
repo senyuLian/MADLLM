@@ -1,15 +1,70 @@
 # MADLLM
 
+[![CI](https://github.com/senyuLian/MADLLM/actions/workflows/ci.yml/badge.svg)](https://github.com/senyuLian/MADLLM/actions/workflows/ci.yml)
 [![Python 3.10–3.11](https://img.shields.io/badge/Python-3.10%20%7C%203.11-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![PyTorch 2.6+](https://img.shields.io/badge/PyTorch-2.6%2B-EE4C2C?logo=pytorch&logoColor=white)](https://pytorch.org/)
 [![Transformers 4.57.6](https://img.shields.io/badge/Transformers-4.57.6-FFD21E)](https://huggingface.co/docs/transformers/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Research Roadmap: Jev 1.13](https://img.shields.io/badge/Research%20Roadmap-Jev%201.13-7C3AED)](https://docs.typesafe.ai/models)
 
 **MADLLM（Multi-Agent Decision Large Language Model）** 是一个面向增强现实（AR）移动边缘计算场景的多智能体离线决策框架。它把多个 AR 用户的状态、目标回报和历史动作组织成全局交错序列，使用预训练语言模型预测离散资源配置动作，并支持 LoRA 参数高效微调。
 
 本仓库包含 AR/MEC 仿真环境、轨迹转换工具、episode-aware 数据集、LLM 策略网络、训练/测试入口，以及覆盖数据管线、模型后端和检查点读写的回归测试。
 
 > 本项目是研究原型。预训练模型和经验池未纳入 Git；完整运行前请先阅读[数据与模型准备](#数据与模型准备)和[已知限制](#已知限制)。
+
+> [!IMPORTANT]
+> **🚀 最新研究方向：Jev × MADLLM 混合决策框架**
+>
+> 截至 2026 年 9 月，TypeSafe AI 的最新稳定 System One 模型为 [`jev-1.13.0`](https://docs.typesafe.ai/models)（官方滚动别名为 `jev-latest`）。它不生成自由文本，而是针对同一状态并行回答 `Choice`、`Score` 和 `Noul` 三类问题，返回可直接被程序消费的类型化结果、概率与置信度。
+>
+> 本项目下一阶段将研究：用 **MADLLM 负责长时序、多智能体协同建模**，用 **Jev 负责快速、类型安全且带置信度的动作提议与风险判断**，再由确定性代码完成数值计算、约束检查和低置信度回退。**当前仓库尚未接入 Jev API，也尚无 Jev 对比实验结果；以下内容是可复现、可验收的开发路线，而不是已完成成果。**
+
+## 🚀 Jev × MADLLM：方法介绍与研究路线
+
+### 为什么将两种方法结合
+
+| 组件 | 擅长解决的问题 | 在混合框架中的角色 |
+| --- | --- | --- |
+| **当前 MADLLM** | 基于 Return-to-Go、全局交错历史和 `pre_r` 的长时序多智能体动作建模 | 本地可训练的主策略；学习跨时间步、跨智能体的协作模式 |
+| **Jev / System One** | 将经过整理的状态映射为封闭选项、语义评分或真假概率，并为结果提供不确定性信号 | 候选动作提议、QoS/SLA 风险判断和策略置信度估计 |
+| **确定性控制层** | 精确算术、动作范围、资源约束、阈值与回退逻辑 | 保留最终控制权，避免让模型承担其不擅长的数值计算 |
+
+Jev 不是现有 Hugging Face 策略骨干的直接替代品。官方文档明确指出 Jev 1.13 更适合语义判断而非精确数值计算，因此 AR 环境中的时延、带宽、QoS、公平性惩罚和 Reward-to-Go 仍由代码计算；Jev 只接收筛选后的结构化状态与语义分桶，负责真正需要模型判断的部分。这样既保留 MADLLM 的离线序列学习能力，也能研究 Jev 的类型化概率输出是否有助于实时决策和安全回退。
+
+```mermaid
+flowchart LR
+    A[AR/MEC 数值观测] --> B[确定性特征计算与语义分桶]
+    B --> C[当前 MADLLM<br/>长时序动作分布]
+    B --> D[Jev System One<br/>Choice / Score / Noul]
+    C --> E[置信度门控与策略仲裁]
+    D --> E
+    E --> F[动作 0-15 与安全回退]
+    F --> G[AR/MEC 环境]
+    G --> A
+```
+
+### 下一步如何使用 Jev
+
+| 阶段 | 计划 | 可验收输出 |
+| --- | --- | --- |
+| **P1：策略适配器** | 新增可选 `JevPolicy`，把局部观测、全局统计、目标回报和 `pre_r` 转为精简 JSON state；通过 `Choice` 在 16 个离散动作中返回候选动作 | Mock API 单元测试、版本与时延日志；默认本地流程不依赖 API Key |
+| **P2：并行风险判断** | 在同一请求中加入 QoS 违约风险 `Noul` 与拥塞等级 `Score`；代码负责全部精确计算和硬约束 | 类型化响应校验、超时/限流处理、可配置置信度阈值 |
+| **P3：混合策略** | 高置信度时采用 Jev 候选，低置信度或 API 异常时回退到 MADLLM/安全动作；同时保留纯 MADLLM 与纯 Jev 基线 | 可重复的策略仲裁测试与失败注入测试 |
+| **P4：对比实验** | 固定经验池、带宽轨迹和随机种子，先离线回放，再进行仿真闭环评估 | 团队奖励、平均 QoS、公平性标准差、P50/P95 决策时延、成本、Brier/ECE 校准误差和回退率 |
+| **P5：知识迁移** | 探索把 Jev 的动作概率和不确定性作为教师信号或辅助特征，蒸馏到可本地部署的 MADLLM 策略中 | Jev 教师、蒸馏策略与原始策略的消融对比 |
+
+相关资料：[TypeSafe Jev 官方介绍](https://typesafe.ai/blog/introducing-system-one-models-and-jev) · [System One 文档](https://docs.typesafe.ai/concepts/system-one) · [Jev 1.13 已知边界](https://docs.typesafe.ai/model-jaggedness/jev-1.13) · [OpenCode Zen 接入说明](https://opencode.ai/docs/en/zen/#jev)
+
+## 零外部资产快速验证
+
+安装依赖后，可在 CPU 上直接运行微型端到端演示，无需下载预训练模型或经验池：
+
+```bash
+python AR_MALLM/smoke_demo.py
+```
+
+该命令会用固定种子生成两段合成多智能体轨迹，依次执行经验池构建、episode-aware Reward-to-Go、微型 GPT-2 + LoRA 一轮训练和全局历史在线采样。成功时输出 `MADLLM smoke demo passed` 及本次运行摘要。它用于验证系统集成，不代表正式模型效果。
 
 ## 工作流程
 
@@ -82,7 +137,7 @@ pre_r(i) = mean(qos[0:i+1]) - penalty × std(qos[0:i+1])
 - 校验状态维度、动作范围、Agent ID、时间步顺序以及数值是否有限；
 - 兼容缺少显式边界字段的旧版 `ExperiencePool` pickle。
 
-## 支持的模型
+## 当前支持的本地模型
 
 模型通过本地 Hugging Face 目录加载。名称和规模别名由 `AR_MALLM/config.py` 定义：
 
@@ -95,6 +150,8 @@ pre_r(i) = mean(qos[0:i+1]) - penalty × std(qos[0:i+1])
 | `t5-lm` | `small`, `base`, `large`, `xl` | 支持 |
 
 `size` 是本地目录别名，实际隐藏维度会从模型自身的 `config.json` 读取。Llama 的多卡切分入口为 `--device-out` 和 `--device-mid`。
+
+> Jev 目前仅列在上方研究路线中，尚未成为可用的 `--plm-type`。计划中的接入方式是远程 System One 策略适配器与混合策略，而不是把 Jev 当作本地 Hugging Face/LoRA 权重加载。
 
 ## 数据与模型准备
 
@@ -244,7 +301,10 @@ python make_exp_pool.py --help
 # 在仓库根目录执行
 python -m pytest -q
 python -m compileall -q AR_MALLM
+python AR_MALLM/smoke_demo.py
 ```
+
+同一组检查会由 [GitHub Actions](https://github.com/senyuLian/MADLLM/actions/workflows/ci.yml) 在 Python 3.10 和 3.11 的 CPU 环境中自动执行。
 
 测试覆盖以下关键路径：
 
@@ -257,6 +317,8 @@ python -m compileall -q AR_MALLM
 
 ```text
 MADLLM/
+├── .github/workflows/ci.yml      # Python 3.10/3.11 持续集成
+├── LICENSE                       # MIT License
 ├── README.md
 ├── requirements.txt              # 主训练环境
 ├── requirements-dev.txt          # pytest 等开发依赖
@@ -267,6 +329,7 @@ MADLLM/
     ├── config.py                 # LLM 训练默认值和路径
     ├── make_exp_pool.py          # JSON 轨迹 → ExperiencePool
     ├── run_plm.py                # 训练/测试统一入口
+    ├── smoke_demo.py             # 无外部资产的 CPU 端到端演示
     ├── AR_env/                   # AR/MEC 仿真环境与轨迹采集
     ├── baseline_special/         # A3C 等传统基线
     ├── plm_special/
@@ -295,4 +358,4 @@ MADLLM/
 
 欢迎提交 Issue 或 Pull Request。联系邮箱：`752384946@qq.com`。
 
-项目原 README 声明采用 MIT License。
+本项目采用 [MIT License](LICENSE)。

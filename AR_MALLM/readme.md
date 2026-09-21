@@ -7,6 +7,9 @@
 以下命令均在 `AR_MALLM/` 中执行。
 
 ```bash
+# 无需模型和数据，先验证完整训练路径
+python smoke_demo.py
+
 # 将已有 JSON 轨迹转换为经验池
 python make_exp_pool.py --input-pattern "path/to/training_data*.json" --output "artifacts/exp_pools/exp_pool.pkl"
 
@@ -34,6 +37,7 @@ artifacts/exp_pools/AR_exp_pool_coma_90_0std_dta_2000.pkl
 | 文件 | 用途 |
 | --- | --- |
 | `run_plm.py` | LLM 策略训练与环境测试 |
+| `smoke_demo.py` | 合成数据 + 微型 GPT-2/LoRA 的 CPU 端到端演示 |
 | `make_exp_pool.py` | JSON 轨迹去重、补全 `pre_r` 并生成经验池 |
 | `config.py` | 训练默认值、模型别名和输出路径 |
 | `config.json` | AR 环境、动作空间和传统 RL 配置 |

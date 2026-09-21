@@ -1,14 +1,41 @@
-# Python
+# Python bytecode and caches
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
 
-# 忽略 AR_MALLM 下的产物/数据
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Packaging
+build/
+dist/
+*.egg-info/
+
+# Editors and operating systems
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Runtime outputs and local datasets
 AR_MALLM/data/
 AR_MALLM/res/
 AR_MALLM/figs/
-
-# 忽略下载的预训练模型
-downloaded_plms/
-
-*.pkl
 AR_MALLM/artifacts/
+
+# Downloaded models and checkpoints
+downloaded_plms/
+*.pkl
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.log
