@@ -112,6 +112,13 @@ def get_model_class(plm_type: str):
     return _MODEL_CLASSES[plm_type]
 
 
+def _checkpoint_dtype_kwargs(model_config):
+    checkpoint_dtype = getattr(model_config, 'dtype', None)
+    if checkpoint_dtype is None:
+        return {}
+    return {'dtype': checkpoint_dtype}
+
+
 def create_device_map_for_llama(device_input_side: str, device_output_side: str, device_middle_side: str=None):
     """
     Create device map for llama. The device map is used to evenly split the llama model into two/three parts on two devices.
@@ -150,6 +157,8 @@ def load_plm(model_name, model_path, specials_to_add = None, **kwargs):
     """
     model_class = get_model_class(plm_type = model_name)
     model_config = model_class.config.from_pretrained(model_path)
+    if 'torch_dtype' not in kwargs and 'dtype' not in kwargs:
+        kwargs.update(_checkpoint_dtype_kwargs(model_config))
     # you can change huggingface model_config here
     if 'gpt' in model_name: # add pad token for gpt
         specials_to_add = ['<pad>']
@@ -163,12 +172,17 @@ def load_plm(model_name, model_path, specials_to_add = None, **kwargs):
     # model = model_class.model.from_pretrained(model_path)
     device_input_side = kwargs.pop('device_input_side', None)
     device_output_side = kwargs.pop('device_output_side', None)
+    device_middle_side = kwargs.pop('device_middle_side', None)
     if 'llama' in model_name and device_input_side is not None and device_output_side is not None:
-        device_middle_side = kwargs.pop('device_middle_side', None)
         device_map = create_device_map_for_llama(device_input_side, device_output_side, device_middle_side)
-        model = model_class.model.from_pretrained(model_path, config=model_config, device_map=device_map)
+        model = model_class.model.from_pretrained(
+            model_path,
+            config=model_config,
+            device_map=device_map,
+            **kwargs,
+        )
     else:
-        model = model_class.model.from_pretrained(model_path, config=model_config)
+        model = model_class.model.from_pretrained(model_path, config=model_config, **kwargs)
     
     tokenizer = model_class.tokenizer.from_pretrained(model_path) 
     print("If tokenizer is loaded: ",tokenizer.encode("hello world"),"\n")
@@ -201,7 +215,11 @@ def load_plm_from_config(config: Any):
     if 'gpt' in plm_config.model_name: # add pad token for gpt
         if "<pad>" not in config.plm.specials_to_add:
             config.plm.specials_to_add.append("<pad>")
-    model = model_class.model.from_pretrained(plm_config.model_path, config=model_config)
+    model = model_class.model.from_pretrained(
+        plm_config.model_path,
+        config=model_config,
+        **_checkpoint_dtype_kwargs(model_config),
+    )
     tokenizer = model_class.tokenizer.from_pretrained(plm_config.model_path)
     wrapper = model_class.wrapper
     model, tokenizer = add_special_tokens(model, tokenizer, specials_to_add=config.plm.specials_to_add)

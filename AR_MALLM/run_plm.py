@@ -57,6 +57,21 @@ def _resize_timestep_embedding(model, num_embeddings):
     model.modules_except_plm[timestep_index] = model.embed_timestep
 
 
+def _fit_timestep_embedding(model, state_dict, key):
+    checkpoint_weight = state_dict.get(key)
+    if checkpoint_weight is None:
+        return
+
+    checkpoint_size = checkpoint_weight.shape[0]
+    target_size = max(model.embed_timestep.num_embeddings, checkpoint_size)
+    _resize_timestep_embedding(model, target_size)
+
+    if checkpoint_size < target_size:
+        expanded_weight = model.embed_timestep.weight.detach().cpu().clone()
+        expanded_weight[:checkpoint_size].copy_(checkpoint_weight)
+        state_dict[key] = expanded_weight
+
+
 def load_model(args, model, model_dir):
     if args.rank > 0:
         # The default adapter already exists because run() constructs the PEFT
@@ -74,8 +89,7 @@ def load_model(args, model, model_dir):
             if module is model.embed_timestep
         )
         timestep_key = f'{timestep_index}.weight'
-        if timestep_key in state_dict:
-            _resize_timestep_embedding(model, state_dict[timestep_key].shape[0])
+        _fit_timestep_embedding(model, state_dict, timestep_key)
 
         model.modules_except_plm.load_state_dict(state_dict)
     else:
@@ -85,8 +99,17 @@ def load_model(args, model, model_dir):
             map_location='cpu',
             weights_only=True,
         )
-        if 'embed_timestep.weight' in state_dict:
-            _resize_timestep_embedding(model, state_dict['embed_timestep.weight'].shape[0])
+        _fit_timestep_embedding(model, state_dict, 'embed_timestep.weight')
+        timestep_index = next(
+            index
+            for index, module in enumerate(model.modules_except_plm)
+            if module is model.embed_timestep
+        )
+        _fit_timestep_embedding(
+            model,
+            state_dict,
+            f'modules_except_plm.{timestep_index}.weight',
+        )
         model.load_state_dict(state_dict)
     return model
 
@@ -205,6 +228,8 @@ def run(args):
     # Keep run-specific settings in memory. Mutating the tracked config.json
     # made one experiment silently change every later experiment.
     config['AR_env_config']['penalty'] = args.penalty
+    if args.result_dir is not None:
+        config['Ex_config']['res_path'] = str(Path(args.result_dir).expanduser().resolve())
     args.runtime_config = config
     
     # 1. set seed
@@ -283,7 +308,10 @@ def run(args):
     )
     if plm_embed_size is None:
         raise ValueError('unable to determine the PLM hidden size from its config')
-    max_ep_len = exp_dataset_info.max_timestep
+    max_ep_len = max(
+        exp_dataset_info.max_timestep,
+        config['RL_config']['max_seq_length'] - 1,
+    )
     rl_policy = OfflineRLPolicy(state_feature_dim=args.state_feature_dim, bitrate_levels=BITRATE_LEVELS, state_encoder=state_encoder, plm=plm, plm_embed_size=plm_embed_size, 
                                            max_length=args.w, max_ep_len=max_ep_len, device=args.device, device_out=args.device_out, which_layer=args.which_layer,
                                            use_pre_r=bool(args.use_pre_r), num_agents=config['env_config']['n_agent'])
@@ -389,6 +417,7 @@ if __name__ == '__main__':
     parser.add_argument('--adapt', action="store_true", help='adapt model')
     parser.add_argument('--test', action="store_true", help='test model')
     parser.add_argument('--model-dir', help='model weight dir for testing')
+    parser.add_argument('--result-dir', help='directory for evaluation outputs')
     parser.add_argument('--ablate-pre-r', action='store_true', help='replace pre_r with a constant during evaluation')
     parser.add_argument('--pre-r-constant', type=float, default=0.0, help='constant value used when pre_r ablation is enabled')
     parser.add_argument(

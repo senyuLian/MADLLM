@@ -1,4 +1,3 @@
-import torch
 from peft import LoraConfig, TaskType, get_peft_model, set_peft_model_state_dict
 from peft.utils.save_and_load import load_peft_weights
 
@@ -31,8 +30,6 @@ def peft_model(plm, plm_type, rank, print_trainable=False, task_type=TaskType.FE
         raise ValueError('LoRA rank must be a positive integer')
     for param in plm.parameters():
         param.requires_grad = False
-        if param.ndim == 1:
-            param.data = param.data.to(torch.float32)
 
     plm.gradient_checkpointing_enable()
     plm.enable_input_require_grads()
@@ -61,4 +58,3 @@ def load_peft_adapter(model, model_dir, adapter_name='default'):
         adapter_state,
         adapter_name=adapter_name,
     )
-

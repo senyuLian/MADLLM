@@ -8,6 +8,7 @@ from plm_special.models.mistral import MistralModel
 from plm_special.models.low_rank import peft_model
 from plm_special.models.opt import OPTModel
 from plm_special.models.t5 import T5Model
+from plm_special.utils.plm_utils import load_plm
 
 
 BACKENDS = [
@@ -111,3 +112,42 @@ def test_supported_backend_lora_backward(name, model_class, config):
         for parameter_name, parameter in model.named_parameters()
         if 'lora_' in parameter_name
     )
+
+
+def test_llama_lora_preserves_bfloat16_base_dtype():
+    model = LlamaModel(BACKENDS[1][2]).to(dtype=torch.bfloat16)
+    model = peft_model(model, 'llama', rank=2)
+    embeddings = torch.zeros(1, 4, 16, dtype=torch.bfloat16, requires_grad=True)
+
+    output = model(
+        inputs_embeds=embeddings,
+        attention_mask=torch.ones(1, 4),
+        use_cache=False,
+        stop_layer_idx=-1,
+    )
+    output.last_hidden_state.float().sum().backward()
+
+    assert output.last_hidden_state.dtype == torch.bfloat16
+    assert any(
+        parameter.grad is not None
+        for parameter_name, parameter in model.named_parameters()
+        if 'lora_' in parameter_name
+    )
+
+
+def test_gpt2_checkpoint_load_preserves_dtype_with_device_options(tmp_path):
+    config = GPT2Config(vocab_size=2, n_positions=16, n_embd=8, n_layer=1, n_head=2)
+    GPT2Model(config).to(dtype=torch.bfloat16).save_pretrained(tmp_path)
+    (tmp_path / 'vocab.json').write_text('{"<|endoftext|>": 0, "<pad>": 1}', encoding='utf-8')
+    (tmp_path / 'merges.txt').write_text('#version: 0.2\n', encoding='utf-8')
+    (tmp_path / 'tokenizer_config.json').write_text('{"pad_token": "<pad>"}', encoding='utf-8')
+
+    model, _, _, _ = load_plm(
+        'gpt2',
+        tmp_path,
+        device_input_side='cpu',
+        device_output_side='cpu',
+        device_middle_side=None,
+    )
+
+    assert model.get_input_embeddings().weight.dtype == torch.bfloat16

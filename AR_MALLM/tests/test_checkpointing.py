@@ -55,7 +55,11 @@ def test_lora_checkpoint_loads_existing_adapter_and_resizes_timestep(tmp_path):
     restored = _policy(max_ep_len=5)
     load_model(args, restored, tmp_path)
 
-    assert restored.embed_timestep.num_embeddings == 3
+    assert restored.embed_timestep.num_embeddings == 6
+    assert torch.equal(
+        restored.embed_timestep.weight[:source.embed_timestep.num_embeddings],
+        source.embed_timestep.weight,
+    )
     assert torch.equal(restored.action_head.weight, source.action_head.weight)
     assert torch.equal(restored.action_head.bias, source.action_head.bias)
     actual_adapter = get_peft_model_state_dict(restored.plm)
@@ -83,7 +87,7 @@ def test_tiny_lora_policy_supports_forward_and_backward():
     )
 
 
-def test_full_checkpoint_resizes_timestep_embedding(tmp_path):
+def test_full_checkpoint_preserves_larger_runtime_timestep_embedding(tmp_path):
     args = SimpleNamespace(rank=-1)
     source = _policy(max_ep_len=2, rank=-1)
     with torch.no_grad():
@@ -93,5 +97,9 @@ def test_full_checkpoint_resizes_timestep_embedding(tmp_path):
     restored = _policy(max_ep_len=5, rank=-1)
     load_model(args, restored, tmp_path)
 
-    assert restored.embed_timestep.num_embeddings == 3
+    assert restored.embed_timestep.num_embeddings == 6
+    assert torch.equal(
+        restored.embed_timestep.weight[:source.embed_timestep.num_embeddings],
+        source.embed_timestep.weight,
+    )
     assert torch.equal(restored.action_head.weight, source.action_head.weight)

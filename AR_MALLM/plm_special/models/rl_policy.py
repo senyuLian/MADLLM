@@ -22,6 +22,23 @@ def _model_context_limit(plm):
 
 
 class OfflineRLPolicy(nn.Module):
+    def _plm_input_dtype(self, fallback):
+        get_base_model = getattr(self.plm, 'get_base_model', None)
+        base_model = get_base_model() if callable(get_base_model) else self.plm
+        for module in base_model.modules():
+            if isinstance(module, nn.Linear):
+                return module.weight.dtype
+        get_input_embeddings = getattr(base_model, 'get_input_embeddings', None)
+        if callable(get_input_embeddings):
+            embeddings = get_input_embeddings()
+            weight = getattr(embeddings, 'weight', None)
+            if weight is not None:
+                return weight.dtype
+        return next(
+            (parameter.dtype for parameter in self.plm.parameters()),
+            fallback,
+        )
+
     def __init__(
             self,
             state_feature_dim,
@@ -193,7 +210,8 @@ class OfflineRLPolicy(nn.Module):
                 f'Encoded sequence has {stacked_inputs.shape[1]} tokens, but the PLM '
                 f'accepts at most {self.max_context_tokens}. Reduce the context window.'
             )
-        stacked_inputs_ln = self.embed_ln(stacked_inputs)
+        plm_dtype = self._plm_input_dtype(stacked_inputs.dtype)
+        stacked_inputs_ln = self.embed_ln(stacked_inputs).to(dtype=plm_dtype)
 
         # Step 4: feed to PLM
         if attention_mask is None:
@@ -228,6 +246,10 @@ class OfflineRLPolicy(nn.Module):
             device=logits.device,
         )
         logits_used = logits.index_select(1, action_embed_positions)
+        logits_used = logits_used.to(
+            device=self.action_head.weight.device,
+            dtype=self.action_head.weight.dtype,
+        )
         action_pred = self.action_head(logits_used)
 
         return action_pred
@@ -307,7 +329,8 @@ class OfflineRLPolicy(nn.Module):
             history = list(reversed(kept_history))
 
         stacked_inputs = torch.cat((*history, current_inputs), dim=1)
-        stacked_inputs_ln = self.embed_ln(stacked_inputs)
+        plm_dtype = self._plm_input_dtype(stacked_inputs.dtype)
+        stacked_inputs_ln = self.embed_ln(stacked_inputs).to(dtype=plm_dtype)
 
         attention_mask = torch.ones((stacked_inputs_ln.shape[0], stacked_inputs_ln.shape[1]), 
                                 dtype=torch.long, device=stacked_inputs_ln.device)
@@ -325,6 +348,10 @@ class OfflineRLPolicy(nn.Module):
 
         # Step 4: predict the bitrate for next chunk
         logits_used = logits[:, -1:]
+        logits_used = logits_used.to(
+            device=self.action_head.weight.device,
+            dtype=self.action_head.weight.dtype,
+        )
         action_pred = self.action_head(logits_used)
         action_pred = action_pred.reshape(-1)
         if forced_action is None:
