@@ -250,9 +250,26 @@ python run_plm.py --adapt --exp-pool-path artifacts/exp_pools/exp_pool.pkl --plm
 ```
 
 训练日志和检查点会写入 `AR_MALLM/data/ft_plms/<模型>/<数据集>_ss-<采样步长>/<实验参数>/`；
-未指定采样步长时目录名使用 `ss-all`。实验目录名包含 LoRA/full、窗口、gamma、状态维度、学习率、warmup、轮数、seed、return scale、penalty 和 `pre_r` 设置。
+未指定采样步长时目录名使用 `ss-all`，实际采样步长等于上下文窗口 `w`。实验目录名包含 LoRA/full、窗口、gamma、状态维度、学习率、warmup、轮数、seed、return scale、penalty 和 `pre_r` 设置。
 独立测试结果默认保存到 `AR_MALLM/artifacts/results/<数据集>_ss-<采样步长>/<实验参数>/`；
 可用 `--result-dir` 指定其他目录。设置 `--rank -1` 使用全参数微调；正整数启用对应秩的 LoRA。
+
+### 实验配置文件
+
+可以从 `AR_MALLM/experiments/llama_lora.json` 开始，为每组实验保存一份 JSON。JSON 键名对应命令行参数，例如 `grad_accum_steps` 对应 `--grad-accum-steps`。参数优先级从高到低为显式命令行参数、实验 JSON、内置默认值。JSON 内的路径相对于该 JSON 所在目录，命令行里的路径相对于当前工作目录。
+
+`env_config` 指定用户到达、带宽、公平性惩罚和评估步数等场景配置。只修改 `penalty` 时，可在实验 JSON 或命令行填写覆盖值。已有经验池里的奖励和 `pre_r` 保留生成时的数值，需要改变离线数据口径时用 `make_exp_pool.py --penalty` 重新生成。
+
+在仓库根目录运行以下命令。
+
+```bash
+python AR_MALLM/run_plm.py --config AR_MALLM/experiments/llama_lora.json --print-config
+python AR_MALLM/run_plm.py --config AR_MALLM/experiments/llama_lora.json --adapt --test --device cuda:0
+```
+
+`--print-config` 在加载模型和经验池前显示最终参数、实际采样步长和输出路径。使用配置文件时，程序在实验目录下增加 `cfg-…` 运行子目录。训练与测试使用同一配置可定位同一次训练。重复训练时用新的 `--run-id` 区分两次运行，指定自定义运行名后在独立测试中使用同一个运行名。
+
+训练目录保存 `resolved_config.json`，评估目录保存 `resolved_eval_config.json`。两份快照记录生效参数、场景、经验池统计和 Git 版本，评估快照还记录实际加载的检查点。用新配置评估旧检查点或更换评估参数时，可以通过 `--model-dir` 显式指向对应的权重目录。
 
 ### 测试
 
@@ -278,6 +295,10 @@ python run_plm.py --test --exp-pool-path artifacts/exp_pools/exp_pool.pkl --plm-
 
 | 参数 | 默认值 | 说明 |
 | --- | ---: | --- |
+| `--config` | 无 | 读取实验 JSON |
+| `--env-config` | `config.json` | 选择 AR 场景配置 |
+| `--print-config` | 关闭 | 查看生效参数和输出路径 |
+| `--run-id` | 使用实验 JSON 时自动生成 | 指定运行子目录名称 |
 | `--plm-type` | `gpt2` | 模型家族 |
 | `--plm-size` | `base` | 本地模型目录别名 |
 | `--rank` | `-1` | `-1` 为全参数微调，正整数为 LoRA rank |
@@ -285,10 +306,12 @@ python run_plm.py --test --exp-pool-path artifacts/exp_pools/exp_pool.pkl --plm-
 | `--gamma` | `1.0` | Reward-to-Go 折扣因子 |
 | `--scale` | `1000` | 训练回报缩放系数 |
 | `--target-return-scale` | `1.0` | 测试初始目标回报相对数据集最大 RTG 的倍数 |
-| `--penalty` | `0.5` | 公平性标准差惩罚系数 |
+| `--penalty` | 场景配置值（默认场景为 `0.5`） | 覆盖公平性标准差惩罚系数 |
 | `--use-pre-r` | `1` | 是否把 `pre_r` 编码为输入令牌 |
 | `--num-epochs` | `80` | 训练轮数 |
+| `--batch-size` | `1` | 当前策略固定每批一个训练窗口 |
 | `--grad-accum-steps` | `32` | 梯度累积步数 |
+| `--grad-norm-clip` | `0.25` | 梯度范数裁剪阈值 |
 | `--device` | 自动检测 | 有 CUDA 时默认为 `cuda:0`，否则为 `cpu` |
 
 完整参数请运行：

@@ -1,5 +1,11 @@
+import hashlib
+import json
+import math
 import os
+import re
+import subprocess
 import sys
+import tempfile
 import numpy as np
 import torch
 import pickle
@@ -9,7 +15,7 @@ from AR_env.assist_func import save_variable
 # Compatibility for older pickled objects that used the pre-v4.26 module path.
 sys.modules.setdefault('transformers.generation_utils', transformers)
 
-from argparse import ArgumentParser, ArgumentDefaultsHelpFormatter
+from argparse import ArgumentParser, ArgumentDefaultsHelpFormatter, BooleanOptionalAction
 from pathlib import Path
 from pprint import pprint
 from types import SimpleNamespace
@@ -18,8 +24,8 @@ from torch.nn import CrossEntropyLoss
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import LambdaLR
 
-from config import cfg
-from rw_config import get_config #
+from config import cfg, profile_arguments
+from rw_config import get_config, resolve_config_path
 from baseline_special.utils.constants import BITRATE_LEVELS
 from plm_special.trainer import Trainer
 from plm_special.evaluate import Runner
@@ -82,6 +88,177 @@ def _experiment_name(args):
     )
 
 
+def _environment_settings(environment):
+    return {
+        'AR_env_config': environment['AR_env_config'],
+        'env_config': {'n_agent': environment['env_config']['n_agent']},
+        'agent_config': {key: environment['agent_config'][key] for key in ('n_action', 'n_obs')},
+        'RL_config': {
+            key: environment['RL_config'][key] for key in ('max_seq_length', 'normalize_r_flag')
+        },
+    }
+
+
+def _profile_run_id(args, environment):
+    # Output locations, execution mode and device placement can change when
+    # evaluating a saved run. They should not change its checkpoint lookup.
+    excluded = {
+        'config', 'env_config', 'print_config', 'adapt', 'test', 'run_id',
+        'model_dir', 'result_dir', 'device', 'device_out', 'device_mid',
+    }
+    settings = {key: value for key, value in vars(args).items() if key not in excluded}
+    identity = json.dumps([settings, _environment_settings(environment)], sort_keys=True, allow_nan=False)
+    return 'cfg-' + hashlib.sha256(identity.encode('utf-8')).hexdigest()[:12]
+
+
+def _resolve_experiment(args):
+    if args.plm_type not in cfg.plm_types:
+        raise ValueError(f'unsupported PLM type: {args.plm_type}')
+    sizes = cfg.plm_embed_sizes[args.plm_type]
+    if args.plm_size not in sizes:
+        supported = ', '.join(sizes)
+        raise ValueError(f'{args.plm_type} does not support size {args.plm_size!r}. Choose from: {supported}')
+
+    args.exp_pool_path = str(Path(args.exp_pool_path).expanduser().resolve())
+    explicit_environment = args.env_config is not None
+    if explicit_environment:
+        requested_environment = Path(args.env_config).expanduser().resolve()
+    else:
+        requested_environment = Path(__file__).with_name('config.json') if args.config else 'config'
+    environment_path = resolve_config_path(requested_environment)
+    args.env_config = str(environment_path)
+    environment = get_config(environment_path)
+
+    scene = environment['AR_env_config']
+    if args.penalty is None:
+        args.penalty = scene['penalty']
+    if type(args.penalty) not in (int, float) or not math.isfinite(args.penalty) or args.penalty < 0:
+        raise ValueError('penalty must be finite and nonnegative')
+    args.penalty = float(args.penalty)
+    scene['penalty'] = args.penalty
+    if (explicit_environment or args.config) and 'user_band_trace_path' in scene:
+        trace_path = Path(scene['user_band_trace_path']).expanduser()
+        scene['user_band_trace_path'] = str((environment_path.parent / trace_path).resolve()) + os.sep
+
+    agent = environment['agent_config']
+    if agent['n_action'] != BITRATE_LEVELS or agent['n_obs'] != BITRATE_LEVELS + 8:
+        raise ValueError(
+            f'the AR policy requires {BITRATE_LEVELS} actions and {BITRATE_LEVELS + 8} observation features'
+        )
+    if environment['env_config']['n_agent'] < scene['max_user_num']:
+        raise ValueError('env_config.n_agent must cover AR_env_config.max_user_num')
+    max_steps = environment['RL_config']['max_seq_length']
+    if type(max_steps) is not int or max_steps <= 0:
+        raise ValueError('RL_config.max_seq_length must be a positive integer')
+
+    if args.config is not None and args.run_id is None:
+        args.run_id = _profile_run_id(args, environment)
+
+    model_name = f'{args.plm_type}_{args.plm_size}'
+    dataset = Path(args.exp_pool_path).stem
+    sample_step = args.sample_step if args.sample_step is not None else 'all'
+    dataset_name = f'{dataset}_ss-{sample_step}'
+    experiment_name = _experiment_name(args)
+    model_root = Path(cfg.plm_ft_dir) / model_name
+    models_dir = model_root / dataset_name / experiment_name
+    results_dir = Path(cfg.results_dir) / dataset_name / experiment_name
+    if args.run_id is None:
+        legacy_models_dir = model_root / f'{dataset}_ss_{args.sample_step}' / (
+            f'rank_{args.rank}_w_{args.w}_gamma_{args.gamma}_sfd_{args.state_feature_dim}'
+            f'_lr_{args.lr}_wd_{args.weight_decay}_warm_{args.warmup_steps}_epochs_{args.num_epochs}_seed_{args.seed}'
+            f'_return_scale_{args.target_return_scale}_penalty_{args.penalty}_use_pre_r_{int(args.use_pre_r)}'
+        )
+        model_dirs = (models_dir, legacy_models_dir)
+    else:
+        models_dir = models_dir / args.run_id
+        results_dir = results_dir / model_name / args.run_id
+        model_dirs = (models_dir,)
+    if args.result_dir is not None:
+        results_dir = Path(args.result_dir).expanduser().resolve()
+        args.result_dir = str(results_dir)
+    if args.model_dir is not None:
+        args.model_dir = str(Path(args.model_dir).expanduser().resolve())
+
+    environment['Ex_config']['res_path'] = str(results_dir)
+    args.runtime_config = environment
+    return SimpleNamespace(
+        pretrained=Path(cfg.plm_dir) / args.plm_type / args.plm_size,
+        models_dir=models_dir,
+        results_dir=results_dir,
+        checkpoints=tuple(path / f'early_stop_{args.which_layer}_checkpoint' for path in model_dirs),
+        best_models=tuple(path / f'early_stop_{args.which_layer}_best_model' for path in model_dirs),
+    )
+
+
+def _select_test_checkpoint(args, paths):
+    if args.model_dir is not None:
+        model_dir = Path(args.model_dir)
+        if not model_dir.is_dir():
+            raise FileNotFoundError(f'model weight directory not found: {model_dir}')
+        return model_dir
+    for candidate in paths.best_models:
+        if candidate.is_dir() and any(candidate.iterdir()):
+            return candidate
+    for candidate in paths.checkpoints:
+        if not candidate.is_dir():
+            continue
+        checkpoints = [path for path in candidate.iterdir() if path.is_dir() and path.name.isdecimal()]
+        if checkpoints:
+            latest = max(checkpoints, key=lambda path: int(path.name))
+            print(f'Best model directory is empty. Using latest checkpoint: {latest}')
+            return latest
+    raise FileNotFoundError(f'no checkpoint found under {paths.models_dir}; train first or pass --model-dir')
+
+
+def _git_version():
+    try:
+        commands = (['rev-parse', 'HEAD'], ['status', '--porcelain'])
+        revision, status = (
+            subprocess.run(
+                ['git', '--no-optional-locks', *command], cwd=cfg._repo_dir,
+                capture_output=True, encoding='utf-8', errors='replace', check=True, timeout=2,
+            ).stdout.strip()
+            for command in commands
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {'commit': None, 'dirty': None}
+    return {'commit': revision, 'dirty': bool(status)}
+
+
+def _run_snapshot(args, paths):
+    return {
+        'parameters': {
+            key: value for key, value in vars(args).items()
+            if key not in {'runtime_config', 'print_config'}
+        },
+        'environment': _environment_settings(args.runtime_config),
+        'paths': {
+            'pretrained_model': str(paths.pretrained),
+            'training_dir': str(paths.models_dir),
+            'checkpoint_dir': str(paths.checkpoints[0]),
+            'best_model_dir': str(paths.best_models[0]),
+            'result_dir': str(paths.results_dir),
+        },
+        'derived': {
+            'sample_step': args.w if args.sample_step is None else args.sample_step,
+            'effective_batch_size': args.batch_size * args.grad_accum_steps,
+        },
+        'git': _git_version(),
+    }
+
+
+def _write_snapshot(path, snapshot):
+    payload = json.dumps(snapshot, ensure_ascii=False, indent=2, allow_nan=False) + '\n'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, suffix='.tmp', delete=False) as file:
+        temporary_path = Path(file.name)
+    try:
+        temporary_path.write_text(payload, encoding='utf-8')
+        temporary_path.replace(path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
 def load_model(args, model, model_dir):
     if args.rank > 0:
         # The default adapter already exists because run() constructs the PEFT
@@ -138,8 +315,12 @@ def adapt(args, model, exp_dataset, exp_dataset_info, checkpoint_dir, best_model
     #学习率预热器，前warmup_step步逐渐增加学习率，后保持稳定
     loss_fn = CrossEntropyLoss()
     runner = Runner(config=args.runtime_config)
-    trainer = Trainer(args, model=model, optimizer=optimizer, exp_dataset=exp_dataset, loss_fn=loss_fn, device=args.device, lr_scheduler=lr_scheduler, 
-                      grad_accum_steps=args.grad_accum_steps)
+    trainer = Trainer(
+        args, model=model, optimizer=optimizer, exp_dataset=exp_dataset,
+        loss_fn=loss_fn, device=args.device, lr_scheduler=lr_scheduler,
+        batch_size=args.batch_size, grad_accum_steps=args.grad_accum_steps,
+        grad_norm_clip=args.grad_norm_clip,
+    )
 
     target_return = exp_dataset_info.max_return * args.target_return_scale
     best_eval_return = float('-inf')
@@ -220,33 +401,28 @@ def test(args, model, exp_dataset_info, model_dir, eval_process_reward_fn):
 
 
 def run(args):
-    if args.plm_type not in cfg.plm_types:
-        raise ValueError(f'unsupported PLM type: {args.plm_type}')
-    if args.plm_size not in cfg.plm_embed_sizes.get(args.plm_type, {}):
-        supported = ', '.join(cfg.plm_embed_sizes.get(args.plm_type, {}))
-        raise ValueError(f'{args.plm_type} does not support size {args.plm_size!r}; choose from: {supported}')
-    if args.exp_pool_path is None:
-        raise ValueError('please specify an experience pool path for training')
-    exp_pool_path = Path(args.exp_pool_path).expanduser().resolve()
+    paths = _resolve_experiment(args)
+    snapshot = _run_snapshot(args, paths)
+    if args.print_config:
+        print(json.dumps(snapshot, indent=2, allow_nan=False))
+        return
+    print('Arguments:')
+    pprint(snapshot['parameters'])
+
+    exp_pool_path = Path(args.exp_pool_path)
     if not exp_pool_path.is_file():
         raise FileNotFoundError(
             f'experience pool not found: {exp_pool_path}. Build one with make_exp_pool.py '
             'or pass --exp-pool-path.'
         )
-    args.exp_pool_path = str(exp_pool_path)
-    config = get_config('config')
-    # Keep run-specific settings in memory. Mutating the tracked config.json
-    # made one experiment silently change every later experiment.
-    config['AR_env_config']['penalty'] = args.penalty
-    if args.result_dir is not None:
-        config['Ex_config']['res_path'] = str(Path(args.result_dir).expanduser().resolve())
-    args.runtime_config = config
+    config = args.runtime_config
     
     # 1. set seed
     set_random_seed(args.seed)
 
     # 2. create training dataset, fetch info
-    with open(args.exp_pool_path, 'rb') as file:
+    with exp_pool_path.open('rb') as file:
+        pool_stat = os.fstat(file.fileno())
         exp_pool = pickle.load(file)
 
     exp_dataset = ExperienceDataset(exp_pool, gamma=args.gamma, scale=args.scale, max_length=args.w, sample_step=args.sample_step)
@@ -270,7 +446,23 @@ def run(args):
         )
     print('Experience dataset info:')
     pprint(exp_dataset_info)
-    
+
+    batches_per_epoch = math.ceil(len(exp_dataset) / args.batch_size)
+    optimizer_steps = args.num_epochs * math.ceil(batches_per_epoch / args.grad_accum_steps)
+    snapshot['dataset'] = {
+        'size_bytes': pool_stat.st_size,
+        'modified_ns': pool_stat.st_mtime_ns,
+        'windows': len(exp_dataset),
+        **{
+            name: value.item() if isinstance(value, np.generic) else value
+            for name, value in exp_dataset.exp_dataset_info.items()
+        },
+    }
+    if args.adapt:
+        snapshot['derived']['optimizer_steps'] = optimizer_steps
+        if args.warmup_steps > optimizer_steps:
+            print(f'Warmup is set to {args.warmup_steps} steps. This run plans {optimizer_steps} optimizer updates.')
+
     # 3. create model
     # 3.1 load plm
     # args.device_out and args.device_mid are used for model parallelism (currently only support llama) 
@@ -278,7 +470,7 @@ def run(args):
     # For data/modules near the output side, we use args.device_out.
     # For data/modules lying in the middle, we use args.device_mid (it can be None). 
     # If args.device == args.device_out == args.device_mid (if not None), everything will be the same as using only one device.
-    plm_path = Path(cfg.plm_dir) / args.plm_type / args.plm_size
+    plm_path = paths.pretrained
     if not plm_path.is_dir():
         raise FileNotFoundError(
             f'pretrained model directory not found: {plm_path}. '
@@ -294,7 +486,8 @@ def run(args):
 
     if args.plm_type != 'llama':
         plm = plm.to(args.device)
-    
+
+    backbone_dtype = str(plm.get_input_embeddings().weight.dtype)
     if args.rank > 0:
         plm = peft_model(plm, args.plm_type, rank=args.rank)
 
@@ -326,70 +519,11 @@ def run(args):
                                            max_length=args.w, max_ep_len=max_ep_len, device=args.device, device_out=args.device_out, which_layer=args.which_layer,
                                            use_pre_r=bool(args.use_pre_r), num_agents=config['env_config']['n_agent'])
 
-    # 4. handling directory and path
-
-    # extract training experience pool information
-    train_exp_pool_info = Path(args.exp_pool_path).stem
-    sample_step = args.sample_step if args.sample_step is not None else 'all'
-    experiment_name = _experiment_name(args)
-    dataset_name = f'{train_exp_pool_info}_ss-{sample_step}'
-
-    if args.result_dir is None:
-        config['Ex_config']['res_path'] = str(
-            Path(cfg.results_dir) / dataset_name / experiment_name
-        )
-
-    models_dir = os.path.join(
-        cfg.plm_ft_dir,
-        f'{args.plm_type}_{args.plm_size}',
-        dataset_name,
-        experiment_name,
-    )
-    checkpoint_dir = os.path.join(models_dir, f'early_stop_{args.which_layer}_checkpoint')
-    best_model_dir = os.path.join(models_dir, f'early_stop_{args.which_layer}_best_model')
-    legacy_models_dir = os.path.join(
-        cfg.plm_ft_dir,
-        f'{args.plm_type}_{args.plm_size}',
-        train_exp_pool_info + f'_ss_{args.sample_step}',
-        f'rank_{args.rank}_w_{args.w}_gamma_{args.gamma}_sfd_{args.state_feature_dim}'
-        f'_lr_{args.lr}_wd_{args.weight_decay}_warm_{args.warmup_steps}_epochs_{args.num_epochs}_seed_{args.seed}'
-        f'_return_scale_{args.target_return_scale}'
-        f'_penalty_{args.penalty}'
-        f'_use_pre_r_{int(args.use_pre_r)}'
-    )
-    legacy_checkpoint_dir = os.path.join(
-        legacy_models_dir,
-        f'early_stop_{args.which_layer}_checkpoint',
-    )
-    legacy_best_model_dir = os.path.join(
-        legacy_models_dir,
-        f'early_stop_{args.which_layer}_best_model',
-    )
-
-    def select_model_dir_for_testing(model_dir, checkpoint_dir, best_model_dir):
-        if model_dir is not None:
-            return model_dir
-        for candidate in (best_model_dir, legacy_best_model_dir):
-            if os.path.exists(candidate) and os.listdir(candidate):
-                return candidate
-        for candidate in (checkpoint_dir, legacy_checkpoint_dir):
-            if os.path.exists(candidate):
-                checkpoints = [
-                    d for d in os.listdir(candidate)
-                    if os.path.isdir(os.path.join(candidate, d))
-                ]
-                numeric_ckpts = [d for d in checkpoints if d.isdigit()]
-                if numeric_ckpts:
-                    numeric_ckpts = sorted(numeric_ckpts, key=int)
-                    latest_ckpt = os.path.join(candidate, numeric_ckpts[-1])
-                    print(
-                        'Warning: best model directory is empty, using latest checkpoint: '
-                        f'{latest_ckpt}'
-                    )
-                    return latest_ckpt
-        raise AssertionError(
-            f"No valid model directory found. Please run --adapt first or pass --model-dir to an existing checkpoint folder. ``best_model_dir`` is empty: {best_model_dir}"
-        )
+    snapshot['model'] = {
+        'backbone_dtype': backbone_dtype,
+        'hidden_size': plm_embed_size,
+        'timestep_embeddings': rl_policy.embed_timestep.num_embeddings,
+    }
 
     # 5. start training/testing
     def process_reward(reward, 
@@ -403,9 +537,20 @@ def run(args):
         return (reward - min_reward) / reward_range / scale
     
     if args.adapt:
-        os.makedirs(checkpoint_dir, exist_ok=True)
-        os.makedirs(best_model_dir, exist_ok=True)
-        log_path = os.path.join(models_dir, f'early_stop_{args.which_layer}_console.log')
+        checkpoint_dir = paths.checkpoints[0]
+        best_model_dir = paths.best_models[0]
+        if args.run_id is not None:
+            try:
+                paths.models_dir.mkdir(parents=True)
+            except FileExistsError as exc:
+                raise FileExistsError(
+                    f'run {args.run_id!r} already exists at {paths.models_dir}. '
+                    'Pass a different --run-id to train a separate run.'
+                ) from exc
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        best_model_dir.mkdir(parents=True, exist_ok=True)
+        _write_snapshot(paths.models_dir / 'resolved_config.json', {**snapshot, 'phase': 'train'})
+        log_path = paths.models_dir / f'early_stop_{args.which_layer}_console.log'
         original_stdout = sys.stdout
         with open(log_path, 'w', encoding='utf-8') as console_log:
             sys.stdout = ConsoleLogger(original_stdout, console_log)
@@ -414,12 +559,24 @@ def run(args):
             finally:
                 sys.stdout = original_stdout
     if args.test:
-        model_dir = select_model_dir_for_testing(args.model_dir, checkpoint_dir, best_model_dir)
-        assert os.path.exists(model_dir), f'Model weight dir {model_dir} does not exist.'
+        model_dir = _select_test_checkpoint(args, paths)
         test(args, rl_policy, exp_dataset_info, model_dir, process_reward)
+        snapshot['model']['timestep_embeddings'] = rl_policy.embed_timestep.num_embeddings
+        _write_snapshot(paths.results_dir / 'resolved_eval_config.json', {
+            **snapshot, 'phase': 'test', 'evaluated_checkpoint': str(model_dir),
+        })
 
-if __name__ == '__main__':
-    parser = ArgumentParser(description=__doc__, formatter_class=ArgumentDefaultsHelpFormatter)
+def parse_args(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    parser = ArgumentParser(
+        description='Train or evaluate a MADLLM policy',
+        formatter_class=ArgumentDefaultsHelpFormatter,
+        allow_abbrev=False,
+    )
+    parser.add_argument('--config', help='JSON experiment profile')
+    parser.add_argument('--env-config', help='AR environment JSON file')
+    parser.add_argument('--print-config', action='store_true', help='print resolved settings and paths without running')
+    parser.add_argument('--run-id', help='isolate training and evaluation outputs under this name')
 
     # 1. 训练数据集设置 - 使用 cfg.default_exp_pool_path
     parser.add_argument('--exp-pool-path', help='经验池路径', default=cfg.default_exp_pool_path)
@@ -437,7 +594,7 @@ if __name__ == '__main__':
     parser.add_argument('--w', type=int, help='上下文窗口', default=cfg.context_window)
     parser.add_argument('--gamma', type=float, default=cfg.gamma)
     parser.add_argument('--target-return-scale', type=float, default=cfg.target_return_scale)
-    parser.add_argument('--penalty', type=float, default=cfg.penalty)
+    parser.add_argument('--penalty', type=float, help='override the fairness penalty in the environment file')
     
     # 5. 训练超参数 - 使用 cfg 中的对应项
     parser.add_argument('--lr', type=float, default=cfg.lr)
@@ -445,20 +602,21 @@ if __name__ == '__main__':
     parser.add_argument('--warmup-steps', type=int, default=cfg.warmup_steps)
     parser.add_argument('--num-epochs', type=int, default=cfg.num_epochs)
     parser.add_argument('--eval-per-epoch', type=int, default=cfg.eval_per_epoch)
+    parser.add_argument('--batch-size', type=int, default=cfg.batch_size, help='windows per batch, currently fixed to 1')
     parser.add_argument('--grad-accum-steps', type=int, default=cfg.grad_accum_steps)
+    parser.add_argument('--grad-norm-clip', type=float, default=cfg.grad_norm_clip)
     parser.add_argument('--seed', type=int, default=cfg.seed)
     parser.add_argument('--scale', type=float, default=cfg.scale)
     parser.add_argument('--use-pre-r', type=int, default=cfg.use_pre_r, choices=[0, 1], help='是否在训练中引入 pre_rs 输入（1=使用，0=关闭）')
 
     parser.add_argument('--save-checkpoint-per-epoch', type=int, help='saving checkpoint per iteration')
-    #parser.add_argument('--target-return-scale', type=float, help='target return, which specifies the expected performance for the model to achieve', default=1) ####
     parser.add_argument('--which-layer', type=int, help='for early stopping (not used in our experiments): specify which layer to stop (layer index starts from 0)', default=-1)
     # other settings
     parser.add_argument('--adapt', action="store_true", help='adapt model')
     parser.add_argument('--test', action="store_true", help='test model')
     parser.add_argument('--model-dir', help='model weight dir for testing')
     parser.add_argument('--result-dir', help='directory for evaluation outputs')
-    parser.add_argument('--ablate-pre-r', action='store_true', help='replace pre_r with a constant during evaluation')
+    parser.add_argument('--ablate-pre-r', action=BooleanOptionalAction, default=False, help='replace pre_r with a constant during evaluation')
     parser.add_argument('--pre-r-constant', type=float, default=0.0, help='constant value used when pre_r ablation is enabled')
     parser.add_argument(
         '--device',
@@ -470,11 +628,33 @@ if __name__ == '__main__':
     parser.add_argument('--device-out', action='store', dest='device_out', help='device (cuda or cpu) to place the split of model near the output')
     parser.add_argument('--device-mid', action='store', dest='device_mid', help='device (cuda or cpu) to place the split of model between the input and output')
     
-    args = parser.parse_args()
+    if '-h' in argv or '--help' in argv:
+        parser.parse_args(['--help'])
+    bootstrap = ArgumentParser(add_help=False, allow_abbrev=False)
+    bootstrap.add_argument('--config')
+    profile, _ = bootstrap.parse_known_args(argv)
+    profile_overrides = []
+    profile_path = None
+    if profile.config is not None:
+        profile_path = Path(profile.config).expanduser().resolve()
+        try:
+            profile_overrides = profile_arguments(profile_path, vars(parser.parse_args([])))
+        except (OSError, ValueError) as exc:
+            parser.error(f'{profile_path}: {exc}')
+    args = parser.parse_args([*profile_overrides, *argv])
+    if profile_path is not None:
+        args.config = str(profile_path)
+
     if args.rank == 0 or args.rank < -1:
         parser.error('--rank must be -1 for full fine-tuning or a positive LoRA rank')
-    if not args.adapt and not args.test:
+    if not (args.adapt or args.test or args.print_config):
         parser.error('select at least one operation: --adapt and/or --test')
+    if args.run_id is not None and re.fullmatch(r'[A-Za-z0-9_-]+', args.run_id) is None:
+        parser.error('--run-id may contain only letters, digits, hyphens and underscores')
+    for name in ('scale', 'gamma', 'lr', 'weight_decay', 'target_return_scale', 'penalty', 'grad_norm_clip', 'pre_r_constant'):
+        value = getattr(args, name)
+        if value is not None and not math.isfinite(value):
+            parser.error(f'--{name.replace("_", "-")} must be finite')
     if args.w <= 0:
         parser.error('--w must be positive')
     if args.state_feature_dim <= 0:
@@ -491,7 +671,7 @@ if __name__ == '__main__':
         parser.error('--weight-decay cannot be negative')
     if args.target_return_scale <= 0:
         parser.error('--target-return-scale must be positive')
-    if args.penalty < 0:
+    if args.penalty is not None and args.penalty < 0:
         parser.error('--penalty cannot be negative')
     if args.warmup_steps < 0:
         parser.error('--warmup-steps cannot be negative')
@@ -499,32 +679,12 @@ if __name__ == '__main__':
         parser.error('--num-epochs must be positive')
     if args.eval_per_epoch <= 0:
         parser.error('--eval-per-epoch must be positive')
+    if args.batch_size != 1:
+        parser.error('the AR policy requires --batch-size 1. Use --grad-accum-steps to adjust the effective batch size')
     if args.grad_accum_steps <= 0:
         parser.error('--grad-accum-steps must be positive')
-
-    # >>> for debug <<<
-    # args.exp_pool_path = 'artifacts/exp_pools/exp_pool.pkl'
-    # args.plm_type = 'llama'
-    # args.plm_size = 'base'
-    # args.rank = 128
-    # args.state_feature_dim = 256
-    # args.num_epochs = 1
-    # args.eval_per_epoch = 1
-    # args.adapt = True
-    # args.test = True
-    # args.device = 'cuda:0'
-    # args.device_out = 'cuda:0'
-    # args.which_layer = -1
-    # args.seed = 100003
-    # >>> for debug <<<
-
-    # command examples:
-    # python run_plm.py --adapt --test --grad-accum-steps 32 --seed 666 --plm-type llama --plm-size base --rank 128 --device cuda:0 --state-feature-dim 256 --w 20 --gamma 1. --lr 0.0001 --warmup-steps 2000 --num-epochs 80 --eval-per-epoch 2 --target-return-scale 1
-    # >>> if you want to use your own experience pool, add arguments '--exp-pool-path your_exp_pool_path' <<<
-    # >>> if you want to use your own trace dataset, add arguments '--trace your_trace --trace-num number_of_traces --fixed-order (if you want to iterate over all traces in a fixed sequential order)' <<<
-    # >>> if you want to use your own video dataset, add arguments '--video your_video'<<<
-    # >>> to enable early exit, pass '--which-layer your_stopping_layer' (Python-style negative indices are supported) <<<
-
+    if args.grad_norm_clip <= 0:
+        parser.error('--grad-norm-clip must be positive')
 
     if args.device_out is None:  
         args.device_out = args.device
@@ -533,9 +693,8 @@ if __name__ == '__main__':
         args.save_checkpoint_per_epoch = args.eval_per_epoch
     if not 0 < args.save_checkpoint_per_epoch <= args.num_epochs:
         parser.error('--save-checkpoint-per-epoch must be in [1, num_epochs]')
+    return args
 
-    print('Arguments:')
-    pprint(args)
-    
-    run(args)
-    
+
+if __name__ == '__main__':
+    run(parse_args())

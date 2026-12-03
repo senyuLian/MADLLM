@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 
@@ -18,7 +19,9 @@ class Config:
     weight_decay = 1e-4
     warmup_steps = 2000
     num_epochs = 80
+    batch_size = 1
     grad_accum_steps = 32
+    grad_norm_clip = 0.25
     seed = 100003
     eval_per_epoch = 1
     
@@ -97,3 +100,36 @@ class Config:
 
 
 cfg = Config()
+
+
+def profile_arguments(path, defaults):
+    """Convert a JSON experiment profile into argparse inputs."""
+    with path.open(encoding='utf-8') as file:
+        profile = json.load(file)
+    if not isinstance(profile, dict):
+        raise ValueError('the experiment profile must be a JSON object')
+
+    cli_only = {'config', 'print_config', 'adapt', 'test'}
+    path_options = {'env_config', 'exp_pool_path', 'model_dir', 'result_dir'}
+    arguments = []
+    for name, value in profile.items():
+        if name not in defaults or name in cli_only:
+            raise ValueError(f'unknown experiment setting {name!r}')
+        option = '--' + name.replace('_', '-')
+        if value is None and defaults[name] is None:
+            continue
+        if name == 'ablate_pre_r':
+            if not isinstance(value, bool):
+                raise ValueError(f'{name} must be a JSON boolean')
+            arguments.append(option if value else '--no-ablate-pre-r')
+            continue
+        if name == 'use_pre_r' and isinstance(value, bool):
+            value = int(value)
+        if name in path_options:
+            if not isinstance(value, str) or not value:
+                raise ValueError(f'{name} must be a nonempty path')
+            value = str((path.parent / Path(value).expanduser()).resolve())
+        if type(value) not in (str, int, float):
+            raise ValueError(f'{name} must be a string or number')
+        arguments.append(f'{option}={value}')
+    return arguments

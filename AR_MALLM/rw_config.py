@@ -124,14 +124,17 @@ def init_config_file(filename=None):
         json.dump(config, f)
 
 
-# read config content from specified json file
-def get_config(filename):
+def resolve_config_path(filename):
     config_path = Path(filename)
     if config_path.suffix.lower() != '.json':
         config_path = config_path.with_suffix('.json')
     if not config_path.is_absolute() and not config_path.exists():
         config_path = CONFIG_DIR / config_path.name
-    with config_path.open(encoding='utf-8') as file:
+    return config_path.resolve()
+
+
+def get_config(filename):
+    with resolve_config_path(filename).open(encoding='utf-8') as file:
         return json.load(file)
 
 

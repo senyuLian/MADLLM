@@ -5,11 +5,16 @@ import time
 from types import SimpleNamespace
 from torch.utils.data import DataLoader
 
+from config import cfg
 from plm_special.utils.utils import process_batch
 
 
 class Trainer:
-    def __init__(self, args, model, optimizer, exp_dataset, loss_fn, device, batch_size=1, grad_accum_steps=1, lr_scheduler=None):
+    def __init__(
+        self, args, model, optimizer, exp_dataset, loss_fn, device,
+        batch_size=cfg.batch_size, grad_accum_steps=1, lr_scheduler=None,
+        grad_norm_clip=cfg.grad_norm_clip,
+    ):
         if grad_accum_steps <= 0:
             raise ValueError('grad_accum_steps must be positive')
         self.args = args
@@ -20,6 +25,7 @@ class Trainer:
         self.device = device
         self.batch_size = batch_size
         self.grad_accum_steps = grad_accum_steps
+        self.grad_norm_clip = grad_norm_clip
         self.lr_scheduler = lr_scheduler
         
         self.exp_dataset_info = SimpleNamespace(**exp_dataset.exp_dataset_info)
@@ -48,7 +54,7 @@ class Trainer:
             group_size = min(self.grad_accum_steps, dataset_size - group_start)
             (train_loss / group_size).backward()
             if ((step + 1) % self.grad_accum_steps == 0) or (step + 1 == dataset_size):
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), .25)
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_norm_clip)
                 self.optimizer.step()
                 self.optimizer.zero_grad(set_to_none=True)
                 if self.lr_scheduler is not None:

@@ -1,0 +1,17 @@
+{
+  "env_config": "../config.json",
+  "exp_pool_path": "../artifacts/exp_pools/exp_pool.pkl",
+  "plm_type": "llama",
+  "plm_size": "base",
+  "rank": 128,
+  "w": 20,
+  "gamma": 1.0,
+  "scale": 1000,
+  "lr": 0.0001,
+  "warmup_steps": 2000,
+  "num_epochs": 10,
+  "batch_size": 1,
+  "grad_accum_steps": 32,
+  "seed": 100003,
+  "use_pre_r": true
+}
