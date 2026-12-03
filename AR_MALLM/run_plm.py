@@ -72,6 +72,16 @@ def _fit_timestep_embedding(model, state_dict, key):
         state_dict[key] = expanded_weight
 
 
+def _experiment_name(args):
+    rank = f'lora{args.rank}' if args.rank > 0 else 'full'
+    return (
+        f'{rank}_w{args.w}_g{args.gamma:g}_sfd{args.state_feature_dim}'
+        f'_lr{args.lr:g}_wd{args.weight_decay:g}_wu{args.warmup_steps}'
+        f'_ep{args.num_epochs}_seed{args.seed}_ret{args.target_return_scale:g}'
+        f'_pen{args.penalty:g}_pre{int(args.use_pre_r)}'
+    )
+
+
 def load_model(args, model, model_dir):
     if args.rank > 0:
         # The default adapter already exists because run() constructs the PEFT
@@ -320,8 +330,24 @@ def run(args):
 
     # extract training experience pool information
     train_exp_pool_info = Path(args.exp_pool_path).stem
+    sample_step = args.sample_step if args.sample_step is not None else 'all'
+    experiment_name = _experiment_name(args)
+    dataset_name = f'{train_exp_pool_info}_ss-{sample_step}'
+
+    if args.result_dir is None:
+        config['Ex_config']['res_path'] = str(
+            Path(cfg.results_dir) / dataset_name / experiment_name
+        )
 
     models_dir = os.path.join(
+        cfg.plm_ft_dir,
+        f'{args.plm_type}_{args.plm_size}',
+        dataset_name,
+        experiment_name,
+    )
+    checkpoint_dir = os.path.join(models_dir, f'early_stop_{args.which_layer}_checkpoint')
+    best_model_dir = os.path.join(models_dir, f'early_stop_{args.which_layer}_best_model')
+    legacy_models_dir = os.path.join(
         cfg.plm_ft_dir,
         f'{args.plm_type}_{args.plm_size}',
         train_exp_pool_info + f'_ss_{args.sample_step}',
@@ -330,23 +356,37 @@ def run(args):
         f'_return_scale_{args.target_return_scale}'
         f'_penalty_{args.penalty}'
         f'_use_pre_r_{int(args.use_pre_r)}'
-    )  #
-    checkpoint_dir = os.path.join(models_dir, f'early_stop_{args.which_layer}_checkpoint')
-    best_model_dir = os.path.join(models_dir, f'early_stop_{args.which_layer}_best_model')
+    )
+    legacy_checkpoint_dir = os.path.join(
+        legacy_models_dir,
+        f'early_stop_{args.which_layer}_checkpoint',
+    )
+    legacy_best_model_dir = os.path.join(
+        legacy_models_dir,
+        f'early_stop_{args.which_layer}_best_model',
+    )
 
     def select_model_dir_for_testing(model_dir, checkpoint_dir, best_model_dir):
         if model_dir is not None:
             return model_dir
-        if os.path.exists(best_model_dir) and os.listdir(best_model_dir):
-            return best_model_dir
-        if os.path.exists(checkpoint_dir):
-            checkpoints = [d for d in os.listdir(checkpoint_dir) if os.path.isdir(os.path.join(checkpoint_dir, d))]
-            numeric_ckpts = [d for d in checkpoints if d.isdigit()]
-            if numeric_ckpts:
-                numeric_ckpts = sorted(numeric_ckpts, key=int)
-                latest_ckpt = os.path.join(checkpoint_dir, numeric_ckpts[-1])
-                print(f"Warning: best model directory is empty, using latest checkpoint: {latest_ckpt}")
-                return latest_ckpt
+        for candidate in (best_model_dir, legacy_best_model_dir):
+            if os.path.exists(candidate) and os.listdir(candidate):
+                return candidate
+        for candidate in (checkpoint_dir, legacy_checkpoint_dir):
+            if os.path.exists(candidate):
+                checkpoints = [
+                    d for d in os.listdir(candidate)
+                    if os.path.isdir(os.path.join(candidate, d))
+                ]
+                numeric_ckpts = [d for d in checkpoints if d.isdigit()]
+                if numeric_ckpts:
+                    numeric_ckpts = sorted(numeric_ckpts, key=int)
+                    latest_ckpt = os.path.join(candidate, numeric_ckpts[-1])
+                    print(
+                        'Warning: best model directory is empty, using latest checkpoint: '
+                        f'{latest_ckpt}'
+                    )
+                    return latest_ckpt
         raise AssertionError(
             f"No valid model directory found. Please run --adapt first or pass --model-dir to an existing checkpoint folder. ``best_model_dir`` is empty: {best_model_dir}"
         )

@@ -8,7 +8,7 @@ from plm_special.models.gpt2 import GPT2Model
 from plm_special.models.low_rank import peft_model
 from plm_special.models.rl_policy import OfflineRLPolicy
 from plm_special.models.state_encoder import UserObsEncoder
-from run_plm import load_model, save_model
+from run_plm import _experiment_name, load_model, save_model
 
 
 def _policy(max_ep_len, rank=2):
@@ -31,6 +31,28 @@ def _policy(max_ep_len, rank=2):
         max_length=1,
         max_ep_len=max_ep_len,
         device='cpu',
+    )
+
+
+def test_experiment_name_summarizes_training_settings():
+    args = SimpleNamespace(
+        rank=8,
+        w=20,
+        gamma=1.0,
+        state_feature_dim=256,
+        lr=1e-4,
+        weight_decay=1e-4,
+        warmup_steps=2000,
+        num_epochs=10,
+        seed=100003,
+        target_return_scale=1.0,
+        penalty=0.5,
+        use_pre_r=1,
+    )
+
+    assert _experiment_name(args) == (
+        'lora8_w20_g1_sfd256_lr0.0001_wd0.0001_wu2000_ep10_seed100003'
+        '_ret1_pen0.5_pre1'
     )
 
 

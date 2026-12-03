@@ -249,7 +249,10 @@ Llama 示例：
 python run_plm.py --adapt --exp-pool-path artifacts/exp_pools/exp_pool.pkl --plm-type llama --plm-size base --rank 128 --device cuda:0 --num-epochs 10 --grad-accum-steps 32
 ```
 
-训练日志和检查点会写入 `AR_MALLM/data/ft_plms/`。设置 `--rank -1` 使用全参数微调；正整数启用对应秩的 LoRA。
+训练日志和检查点会写入 `AR_MALLM/data/ft_plms/<模型>/<数据集>_ss-<采样步长>/<实验参数>/`；
+未指定采样步长时目录名使用 `ss-all`。实验目录名包含 LoRA/full、窗口、gamma、状态维度、学习率、warmup、轮数、seed、return scale、penalty 和 `pre_r` 设置。
+独立测试结果默认保存到 `AR_MALLM/artifacts/results/<数据集>_ss-<采样步长>/<实验参数>/`；
+可用 `--result-dir` 指定其他目录。设置 `--rank -1` 使用全参数微调；正整数启用对应秩的 LoRA。
 
 ### 测试
 
