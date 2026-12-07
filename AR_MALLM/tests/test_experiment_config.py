@@ -181,6 +181,11 @@ def test_profile_trains_and_evaluates_with_matching_snapshots(tmp_path, output_d
     with (tmp_path / 'pool.pkl').open('wb') as file:
         pickle.dump(pool, file)
     scene = get_config(cfg._module_dir / 'config.json')
+    scene['env_config']['n_agent'] = 1
+    scene['AR_env_config']['max_user_num'] = 1
+    scene['AR_env_config']['user_arrive_time'] = [0]
+    scene['AR_env_config']['user_active_time'] = 2
+    scene['AR_env_config']['sys_active_time'] = 2
     scene['RL_config']['max_seq_length'] = 2
     write_json(tmp_path / 'scene.json', scene)
     profile = write_json(tmp_path / 'fit.json', {
