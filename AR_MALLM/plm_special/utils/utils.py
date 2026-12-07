@@ -1,5 +1,6 @@
 import os
 import random
+from contextlib import contextmanager
 import numpy as np
 from baseline_special.utils.constants import BITRATE_LEVELS
 try:  # baselines use a different conda environment without torch, so we need to skip ModuleNotFoundError when runing baselines
@@ -50,6 +51,26 @@ def set_random_seed(seed):
         torch.backends.cudnn.benchmark = False
         torch.backends.cudnn.deterministic = True
     random.seed(seed)
+
+@contextmanager
+def isolated_random_seed(seed):
+    numpy_state = np.random.get_state()
+    python_state = random.getstate()
+    torch_state = torch.get_rng_state()
+    cuda_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+    cudnn_benchmark = torch.backends.cudnn.benchmark
+    cudnn_deterministic = torch.backends.cudnn.deterministic
+    try:
+        set_random_seed(seed)
+        yield
+    finally:
+        np.random.set_state(numpy_state)
+        random.setstate(python_state)
+        torch.set_rng_state(torch_state)
+        if cuda_states is not None:
+            torch.cuda.set_rng_state_all(cuda_states)
+        torch.backends.cudnn.benchmark = cudnn_benchmark
+        torch.backends.cudnn.deterministic = cudnn_deterministic
 
 
 

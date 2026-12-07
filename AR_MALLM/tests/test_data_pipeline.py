@@ -1,13 +1,19 @@
+import random
+from types import SimpleNamespace
 import numpy as np
 import torch
 
+from config import cfg
 from make_exp_pool import build_experience_pool
+from AR_env.AR_env_rl import Env
 from AR_env.episode_batch import Episode_Batch
+from plm_special.evaluate import Runner
 from plm_special.data.dataset import ExperienceDataset
 from plm_special.data.exp_pool import ExperiencePool
 from plm_special.models.rl_policy import OfflineRLPolicy
 from plm_special.models.state_encoder import UserObsEncoder
-from plm_special.utils.utils import process_batch
+from plm_special.utils.utils import isolated_random_seed, process_batch
+from rw_config import get_config
 
 
 def _state(value=0.0):
@@ -142,6 +148,144 @@ def test_experience_pool_builder_reconstructs_pre_r_and_episode_boundaries():
     assert pool.pre_rs[3] == 2.5  # previous mean([2, 4]) - 0.5 * std([2, 4])
     assert pool.dones == [False, False, False, True] * 2
     assert pool.episode_ids == [0, 0, 0, 0, 1, 1, 1, 1]
+
+
+def test_experience_pool_builder_preserves_online_pre_r():
+    records = [
+        {
+            'episode': 0,
+            'step': 0,
+            'agent_id': 0,
+            'obs': _state(),
+            'agent_action': 1,
+            'agent_reward': 2.0,
+            'reward': 3.0,
+            'pre_r': 0.25,
+        },
+        {
+            'episode': 0,
+            'step': 1,
+            'agent_id': 0,
+            'obs': _state(),
+            'agent_action': 2,
+            'agent_reward': 4.0,
+            'reward': 5.0,
+            'pre_r': 0.0,
+        },
+    ]
+
+    pool = build_experience_pool(records)
+
+    assert pool.pre_rs == [0.25, 0.0]
+
+
+def test_environment_waits_for_step_queries_before_reward_is_ready():
+    env = object.__new__(Env)
+    env.max_t_ep = 2
+    env._expected_queries_by_step = {0: 0, 1: 0}
+    env._resolved_queries_by_step = {0: 0, 1: 0}
+    env._registered_reward_steps = set()
+    env._registered_query_ids = set()
+    env.Qos_memory = []
+    env.User_Qos_memory = []
+    env.get_current_reward = lambda t_ep: float(t_ep)
+    queries = [
+        SimpleNamespace(id=index, user_id=0, t_ep=0)
+        for index in range(2)
+    ]
+    user = SimpleNamespace(id=0, cur_query_list=queries)
+
+    env.register_step_queries(0, user)
+    env.register_reward_step(1)
+    assert not env.reward_step_is_ready(0)
+    assert env.get_ready_rewards(0, 2) == (0, [])
+
+    for query in queries:
+        query.QoS = 0.5
+        query.User_QoS = 0.5
+        query.geneTime = 0
+        query.end_time = 1
+        env._record_query_qos(query)
+
+    assert env.reward_step_is_ready(0)
+    assert len(env.User_Qos_memory) == 2
+    assert env.get_ready_rewards(0, 2) == (2, [0.0, 1.0])
+
+
+def test_environment_is_drained_only_after_queues_and_gpu_are_idle():
+    env = object.__new__(Env)
+    env.stopflag = True
+    env.Users = [SimpleNamespace(cur_query_list=[])]
+    env.BaseStation = SimpleNamespace(
+        Histogram=SimpleNamespace(compute=lambda: 0),
+        gpu_cluster=[SimpleNamespace(busy_flag=True)],
+    )
+
+    assert not env.is_drained()
+    env.BaseStation.gpu_cluster[0].busy_flag = False
+    assert env.is_drained()
+
+
+def test_final_action_schedules_user_stop_even_without_new_queries():
+    env = object.__new__(Env)
+    env.sys_time = 1000
+    env.user_active_time = 2000
+    user = SimpleNamespace(gene_time=0, cur_query_list=[], stop_time=-1)
+
+    env.schedule_user_stop_if_due(user)
+
+    assert user.stop_time == 1001
+
+
+def test_evaluator_drains_environment_and_finalizes_all_reward_steps():
+    config = get_config(cfg._module_dir / 'config.json')
+    config['env_config']['n_agent'] = 1
+    config['AR_env_config']['max_user_num'] = 1
+    config['AR_env_config']['user_arrive_time'] = [0]
+    config['AR_env_config']['fixed_band'] = [60000]
+    config['AR_env_config']['user_active_time'] = 4
+    config['AR_env_config']['user_band_trace'] = 'fix'
+    config['RL_config']['max_seq_length'] = 4
+
+    class FixedPolicy:
+        def clear_dq(self):
+            pass
+
+        def eval(self):
+            pass
+
+        def sample(self, _agent_id, _pre_r, _state, _target_return, _timestep, forced_action=None):
+            return 1 if forced_action is None else forced_action
+
+    runner = Runner(config)
+    result = runner.evaluate_on_AR_Env(
+        SimpleNamespace(seed=7, gamma=1.0, ablate_pre_r=False),
+        FixedPolicy(),
+        target_return=0.1,
+    )
+
+    assert runner.env.is_drained()
+    assert runner.env.realstopflag
+    assert result['episodes_len'] == 4
+    assert np.isclose(result['sum'], sum(query[1] for query in runner.env.User_Qos_memory))
+
+
+def test_isolated_random_seed_restores_training_random_states():
+    random.seed(17)
+    np.random.seed(17)
+    torch.manual_seed(17)
+    expected = (random.random(), np.random.random(), torch.rand(1).item())
+
+    random.seed(17)
+    np.random.seed(17)
+    torch.manual_seed(17)
+    with isolated_random_seed(99):
+        random.random()
+        np.random.random()
+        torch.rand(1)
+
+    actual = (random.random(), np.random.random(), torch.rand(1).item())
+    assert actual == expected
 
 
 def test_online_sampling_uses_global_multi_agent_history():

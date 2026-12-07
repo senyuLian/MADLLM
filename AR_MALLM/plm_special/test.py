@@ -2,7 +2,7 @@ import torch
 from rw_config import get_config
 from AR_env.User import update_time, ObT
 import numpy as np  
-from plm_special.utils.utils import set_random_seed
+from plm_special.utils.utils import isolated_random_seed
 from AR_env.AR_env_rl import Env
 
 class test_on_env:
@@ -18,47 +18,63 @@ class test_on_env:
         self.env = Env(self.config)
 
     def evaluate_on_AR_Env(self, args, model, target_return, process_reward_fn=None):
-        
+        with isolated_random_seed(args.seed):
+            return self._evaluate_on_AR_Env(
+                args, model, target_return, process_reward_fn
+            )
+
+    def _evaluate_on_AR_Env(self, args, model, target_return, process_reward_fn=None):
         if process_reward_fn is None:
             process_reward_fn = lambda x: x
         self.reset()
-        ##########################################################
         model.clear_dq()
-        # target_return = target_return / args.scale
-        ##########################################################
 
-        # [修改点]: 开启 eval 模式
         model.eval()
 
-        # [修改点]: 将整个执行和后续计算推入 no_grad() 块中
         with torch.no_grad():
             episodes_return, episodes_len = 0, 0
-            
-            set_random_seed(args.seed)
+            next_reward_step = 0
+
+            def consume_ready_rewards():
+                nonlocal next_reward_step, target_return, episodes_return, episodes_len
+                next_reward_step, ready_rewards = self.env.get_ready_rewards(
+                    next_reward_step, self.t_ep
+                )
+                for raw_reward in ready_rewards:
+                    reward = process_reward_fn(raw_reward)
+                    target_return = (target_return - reward) / args.gamma
+                    episodes_return += reward
+                    episodes_len += 1
+
             actions = np.zeros((1, self.env.max_user_num))  # 形状为(1, n_agents)
       
             while True:
-                if self.t_ep >= self.t_ep_max:  # 超过最大步数则终止
-                    break
-
-                print(self.t_ep)
                 self.env.start()
+                if (
+                    self.t_ep >= self.t_ep_max
+                    and not self.env.can_drain_after_action_horizon()
+                ):
+                    raise RuntimeError(
+                        'max_seq_length reached before all users had a scheduled stop time'
+                    )
+
+                if self.env.sys_time % update_time == 0:
+                    consume_ready_rewards()
+
                 for i in range(self.env.max_user_num):
                     if self.env.Users[i].active_flag and self.t_ep < self.t_ep_max:
                         self.env.user_active_flag[self.t_ep][i] = 1
-                #############
-                if self.env.sys_time % update_time == 0 and any(user.active_flag == 1 for user in self.env.Users):                
-                    if self.t_ep > 0: # 跳过初始状态
-                        reward = self.env.get_current_reward(self.t_ep-1)   #所有活跃用户该时刻内的qos均值-公平性惩罚值
-                        reward = process_reward_fn(reward)
-                        target_return = (target_return - reward) / args.gamma
-                        episodes_return += reward
-                        episodes_len += 1
-                #############
 
-                if (self.env.sys_time - update_time) in self.env.stage_time or (self.env.sys_time in self.env.stage_time): #有新用户到达的时刻
+                is_stage_time = (
+                    self.env.sys_time - update_time in self.env.stage_time
+                    or self.env.sys_time in self.env.stage_time
+                )
+                if (
+                    self.t_ep < self.t_ep_max
+                    and not self.env.stopflag
+                    and is_stage_time
+                ):
                     obs = self.env.get_obs()
-                    ##############
                     for user_id in range(self.env.max_user_num):
                         user = self.env.Users[user_id]                   
                         # 跳过新到达用户（已经处理过）
@@ -74,8 +90,6 @@ class test_on_env:
                             pre_r = args.pre_r_constant
                         user_action = model.sample(user_id, pre_r, user_obs, target_return, self.t_ep)
                         actions[0][user_id] = user_action
-                    ##########################
-
                     for user_id in list(self.env.newest_arrive_user): #处理新到达的用户
                         initial_action = self.config['AR_env_config']['init_actions'][user_id]
                         pre_r = self.env.get_tp_pre_add_r(self.t_ep - 1, user_id) if self.t_ep > 0 else 0
@@ -93,17 +107,23 @@ class test_on_env:
                         if (self.env.sys_time - update_time) in self.env.stage_time:
                             self.env.newest_arrive_user.remove(user_id)
 
+                    self.env.register_reward_step(self.t_ep)
                     for user in self.env.Users: ###更新用户对象
                         if user.stop_flag is False and user.active_flag is True:
                             user.update_parameters(self.env.sys_time, self.env.user_alg_name, action=int(actions[0][user.id]), t_ep=self.t_ep)
+                            self.env.register_step_queries(self.t_ep, user)
+                            self.env.schedule_user_stop_if_due(user)
                             self.env.queries_num += len(user.cur_query_list)
                     self.t_ep += 1
 
 
-                elif self.env.sys_time % update_time == 0 and not self.env.stopflag: #更新节点
+                elif (
+                    self.t_ep < self.t_ep_max
+                    and self.env.sys_time % update_time == 0
+                    and not self.env.stopflag
+                ):
 
                     obs = self.env.get_obs()
-                    #########################
                     for user_id in range(self.env.max_user_num):
                         user = self.env.Users[user_id]                   
                         # 跳过新到达用户（已经处理过）
@@ -119,29 +139,26 @@ class test_on_env:
                             pre_r = args.pre_r_constant
                         user_action = model.sample(user_id, pre_r, user_obs, target_return, self.t_ep)
                         actions[0][user_id] = user_action
-                    ##########################
-
+                    self.env.register_reward_step(self.t_ep)
                     for user in self.env.Users:
                         if user.stop_flag is False and user.active_flag is True:
                             user.update_parameters(self.env.sys_time, self.env.user_alg_name, action=actions[0][user.id], t_ep=self.t_ep)
-                            if self.env.sys_time == user.gene_time + self.env.user_active_time - update_time:
-                                user.stop_time = user.cur_query_list[-1].arrivalTime
-                                user.last_query = user.cur_query_list[-1]
+                            self.env.register_step_queries(self.t_ep, user)
+                            self.env.schedule_user_stop_if_due(user)
                             self.env.queries_num += len(user.cur_query_list)
                     self.t_ep += 1
 
                 self.env.run()
-                if self.env.stopflag:
-                    break
-                
-                if self.env.realstopflag is True:
+                if self.env.is_drained():
+                    consume_ready_rewards()
+                    if next_reward_step < self.t_ep:
+                        raise RuntimeError(
+                            f'environment drained before reward timestep {next_reward_step} was finalized'
+                        )
                     break
                 self.env.sys_time += 1
             
-            r = self.env.get_all_reward()
-            sum_reward = np.sum(r) #一个episode中，不同时间步的总reward之和
-            print(sum_reward)
-
+            sum_reward = np.sum(self.env.get_all_reward())
             ctime_lst = []
             for i in range(len(self.env.User_Qos_memory)):
                 start_time = self.env.User_Qos_memory[i][3]
@@ -191,9 +208,5 @@ class test_on_env:
                 sum4stages[k] = np.sum(user_sum4stages[k])
                 std4stages[k] = np.std(user_sum4stages[k][stages_index[k][0]:stages_index[k][1]])
             all_std = np.sum(std4stages)
-
-            if std == all_std:
-                print('yes')
-            
 
         return  sum, std, all_std, sum_reward, ctime_lst

@@ -47,16 +47,26 @@ class EpisodeRunner:
     def run(self, test_mode):
         self.reset()
 
-         
+        terminal_marked = False
         while True:
-            if self.t_ep >= self.t_ep_max:  # 超过最大步数则终止
-                break
             self.env.start()
+            if (
+                self.t_ep >= self.t_ep_max
+                and not self.env.can_drain_after_action_horizon()
+            ):
+                raise RuntimeError(
+                    'max_seq_length reached before all users had a scheduled stop time'
+                )
+
             for i in range(self.env.max_user_num):
                 if self.env.Users[i].active_flag and self.t_ep < self.t_ep_max:
                     self.env.user_active_flag[self.t_ep][i] = 1
 
-            if (self.env.sys_time - update_time) in self.env.stage_time or (self.env.sys_time in self.env.stage_time):
+            is_stage_time = (
+                self.env.sys_time - update_time in self.env.stage_time
+                or self.env.sys_time in self.env.stage_time
+            )
+            if self.t_ep < self.t_ep_max and not self.env.stopflag and is_stage_time:
 
                 obs = self.env.get_obs()
                 state = self.env.get_state()
@@ -87,6 +97,10 @@ class EpisodeRunner:
                             'agent_id': user_id,
                             'obs': obs_numpy[user_id].tolist(),
                             'agent_action': int(actions_numpy[0][user_id]),
+                            'pre_r': float(
+                                self.env.get_tp_pre_add_r(self.t_ep - 1, user_id)
+                                if self.t_ep > 0 else 0.0
+                            ),
                             'agent_active': True,
                             'agent_done': False,
                             'timestamp': self.env.sys_time,
@@ -98,14 +112,21 @@ class EpisodeRunner:
                 ##################
 
                 self.batch.update_batch('actions', actions, self.t_ep)
+                self.env.register_reward_step(self.t_ep)
                 for user in self.env.Users:
                     if user.stop_flag is False and user.active_flag is True:
                         user.update_parameters(self.env.sys_time, self.env.user_alg_name, action=int(actions[0][user.id]), t_ep=self.t_ep)
+                        self.env.register_step_queries(self.t_ep, user)
+                        self.env.schedule_user_stop_if_due(user)
                         self.env.queries_num += len(user.cur_query_list)
                 self.t_ep += 1
 
 
-            elif self.env.sys_time % update_time == 0 and not self.env.stopflag:
+            elif (
+                self.t_ep < self.t_ep_max
+                and self.env.sys_time % update_time == 0
+                and not self.env.stopflag
+            ):
 
                 obs = self.env.get_obs()
                 state = self.env.get_state()
@@ -128,6 +149,10 @@ class EpisodeRunner:
                             'agent_id': user_id,
                             'obs': obs_numpy[user_id].tolist(),
                             'agent_action': int(actions_numpy[0][user_id]),
+                            'pre_r': float(
+                                self.env.get_tp_pre_add_r(self.t_ep - 1, user_id)
+                                if self.t_ep > 0 else 0.0
+                            ),
                             'agent_active': True,
                             'agent_done': False,
                             'timestamp': self.env.sys_time,
@@ -138,21 +163,26 @@ class EpisodeRunner:
                 ###########################
 
                 self.batch.update_batch('actions', actions, self.t_ep)
+                self.env.register_reward_step(self.t_ep)
                 for user in self.env.Users:
                     if user.stop_flag is False and user.active_flag is True:
                         user.update_parameters(self.env.sys_time, self.env.user_alg_name, action=actions[0][user.id], t_ep=self.t_ep)
-                        if self.env.sys_time == user.gene_time + self.env.user_active_time - update_time:
-                            user.stop_time = user.cur_query_list[-1].arrivalTime
-                            user.last_query = user.cur_query_list[-1]
+                        self.env.register_step_queries(self.t_ep, user)
+                        self.env.schedule_user_stop_if_due(user)
                         self.env.queries_num += len(user.cur_query_list)
                 self.t_ep += 1
 
 
-            if self.env.stopflag:
+            if self.env.stopflag and not terminal_marked and self.t_ep > 0:
                 self.batch.update_batch('terminated', 1, self.t_ep-1)
+                terminal_marked = True
             self.env.run()
-            if self.env.realstopflag is True:
-
+            if self.env.is_drained():
+                for reward_step in range(self.t_ep):
+                    if not self.env.reward_step_is_ready(reward_step):
+                        raise RuntimeError(
+                            f'environment drained before reward timestep {reward_step} was finalized'
+                        )
 
                 last_state = self.env.get_state()
                 last_obs = self.env.get_obs()

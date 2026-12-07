@@ -1,10 +1,11 @@
-from .User import User, ObT
+from .User import User, ObT, update_time
 from .BaseStation import BaseStation, Batch
 import numpy as np
 import torch as th
 import math
 from .assist_func import one_hot
 import copy
+from collections import defaultdict
 
 
 class Env(object):
@@ -29,6 +30,10 @@ class Env(object):
 
         self.Qos_memory = []  # 保存请求的用户以及QoS
         self.User_Qos_memory = []  # 保存用户角度的请求
+        self._expected_queries_by_step = defaultdict(int)
+        self._resolved_queries_by_step = defaultdict(int)
+        self._registered_reward_steps = set()
+        self._registered_query_ids = set()
         self.queries_num = 0  # 系统在时间段内处理的请求数量
         self.Batches = []  # 记录系统的batch选择
 
@@ -94,8 +99,7 @@ class Env(object):
                     query_temp.end_time = query_temp.geneTime + query_temp.hardddl
                     query_temp.QoS = 0
                     query_temp.User_QoS = 0
-                    self.Qos_memory.append([query_temp.user_id, query_temp.QoS, query_temp.id, query_temp.geneTime, query_temp.end_time])
-                    self.User_Qos_memory.append([query_temp.user_id, query_temp.QoS, query_temp.id, query_temp.geneTime, query_temp.end_time, query_temp.t_ep])
+                    self._record_query_qos(query_temp)
 
         # 更新用户的状态
         for i in range(len(self.Users)):
@@ -113,11 +117,74 @@ class Env(object):
                 if user.stop_flag is False:
                     self.stopflag = False
 
-        # 更新环境真实截止状态
-        self.realstopflag = True
-        for user in self.Users:
-            if user.real_stop_flag is False:
-                self.realstopflag = False
+        self.realstopflag = False
+
+    def register_reward_step(self, t_ep):
+        if not 0 <= t_ep < self.max_t_ep:
+            raise ValueError(f'timestep must be in [0, {self.max_t_ep}), got {t_ep}')
+        self._registered_reward_steps.add(t_ep)
+
+    def register_step_queries(self, t_ep, user):
+        self.register_reward_step(t_ep)
+        for query in user.cur_query_list:
+            if query.t_ep != t_ep:
+                continue
+            query_key = (query.user_id, query.id)
+            if query_key in self._registered_query_ids:
+                continue
+            self._registered_query_ids.add(query_key)
+            self._expected_queries_by_step[t_ep] += 1
+
+    def reward_step_is_ready(self, t_ep):
+        return (
+            t_ep in self._registered_reward_steps
+            and self._resolved_queries_by_step[t_ep] >= self._expected_queries_by_step[t_ep]
+        )
+
+    def get_ready_rewards(self, first_step, before_step):
+        rewards = []
+        while first_step < before_step and self.reward_step_is_ready(first_step):
+            rewards.append(self.get_current_reward(first_step))
+            first_step += 1
+        return first_step, rewards
+
+    def is_drained(self):
+        if not self.stopflag or self.BaseStation.Histogram.compute() > 0:
+            return False
+        if any(user.cur_query_list for user in self.Users):
+            return False
+        return not any(gpu.busy_flag for gpu in self.BaseStation.gpu_cluster)
+
+    def can_drain_after_action_horizon(self):
+        return all(
+            user.real_stop_flag or (user.active_flag and user.stop_time >= 0)
+            for user in self.Users
+        )
+
+    def schedule_user_stop_if_due(self, user):
+        final_action_time = user.gene_time + self.user_active_time - update_time
+        if self.sys_time != final_action_time:
+            return
+
+        last_arrival_time = (
+            user.cur_query_list[-1].arrivalTime
+            if user.cur_query_list
+            else self.sys_time + 1
+        )
+        user.stop_time = max(self.sys_time + 1, last_arrival_time)
+        if user.cur_query_list:
+            user.last_query = user.cur_query_list[-1]
+
+    def _record_query_qos(self, query):
+        self.Qos_memory.append([
+            query.user_id, query.QoS, query.id, query.geneTime, query.end_time,
+        ])
+        self.User_Qos_memory.append([
+            query.user_id, query.User_QoS, query.id, query.geneTime,
+            query.end_time, query.t_ep,
+        ])
+        if query.t_ep >= 0:
+            self._resolved_queries_by_step[query.t_ep] += 1
 
     def run(self):
         step_flag = -1
@@ -165,8 +232,7 @@ class Env(object):
                         query.end_flag = True
                         query.qos_compute()
                         query.user_qos_compute()
-                        self.Qos_memory.append([query.user_id, query.QoS, query.id, query.geneTime, query.end_time])
-                        self.User_Qos_memory.append([query.user_id, query.User_QoS, query.id, query.geneTime, query.end_time, query.t_ep])
+                        self._record_query_qos(query)
 
                 if 0 < self.BaseStation.Histogram.compute() < gpu.batch.real_size and self.stopflag is True:
                     gpu.busy_flag = True
@@ -200,11 +266,11 @@ class Env(object):
                         query.end_flag = True
                         query.qos_compute()
                         query.user_qos_compute()
-                        self.Qos_memory.append([query.user_id, query.QoS, query.id, query.geneTime, query.end_time])
-                        self.User_Qos_memory.append([query.user_id, query.User_QoS, query.id, query.geneTime, query.end_time, query.t_ep])
+                        self._record_query_qos(query)
         if step_flag >= 0:
             if self.bs_alg_name == 'new_heur_inter':
                 self.choose_action_NewHeuristic(step_flag, 0.4, 0.8)
+        self.realstopflag = self.is_drained()
 
     def choose_action_NewHeuristic(self, gpu_id, a=0.5, k=0.5):
         param = []
@@ -392,6 +458,9 @@ class Env(object):
 
     # pre_r
     def get_tp_pre_add_r(self, t_ep, id):
+        if t_ep < 0 or not self.reward_step_is_ready(t_ep):
+            return 0.0
+
         # 获取当前时间步各用户的QoS
         users_current_qos = np.zeros(self.max_user_num)
         r_pre = np.zeros(self.max_user_num)
