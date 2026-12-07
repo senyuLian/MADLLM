@@ -15,7 +15,7 @@ from AR_env.assist_func import save_variable
 # Compatibility for older pickled objects that used the pre-v4.26 module path.
 sys.modules.setdefault('transformers.generation_utils', transformers)
 
-from argparse import ArgumentParser, ArgumentDefaultsHelpFormatter, BooleanOptionalAction
+from argparse import ArgumentParser, ArgumentDefaultsHelpFormatter
 from pathlib import Path
 from pprint import pprint
 from types import SimpleNamespace
@@ -32,7 +32,7 @@ from plm_special.evaluate import Runner
 from plm_special.test import test_on_env
 from plm_special.data.dataset import ExperienceDataset
 from plm_special.models.rl_policy import OfflineRLPolicy
-from plm_special.models.state_encoder import UserObsEncoder #
+from plm_special.models.state_encoder import UserObsEncoder
 from plm_special.models.low_rank import load_peft_adapter, peft_model
 from plm_special.utils.utils import set_random_seed
 from plm_special.utils.plm_utils import load_plm
@@ -86,6 +86,18 @@ def _experiment_name(args):
         f'_ep{args.num_epochs}_seed{args.seed}_ret{args.target_return_scale:g}'
         f'_pen{args.penalty:g}_pre{int(args.use_pre_r)}'
     )
+
+
+def _epoch_due(epoch, interval, num_epochs):
+    completed_epochs = epoch + 1
+    return completed_epochs % interval == 0 or completed_epochs == num_epochs
+
+
+def _normalize_reward(reward, min_reward, max_reward, scale):
+    reward_range = max_reward - min_reward
+    if reward_range == 0:
+        return 0.0
+    return (reward - min_reward) / reward_range / scale
 
 
 def _environment_settings(environment):
@@ -323,7 +335,7 @@ def adapt(args, model, exp_dataset, exp_dataset_info, checkpoint_dir, best_model
     )
 
     target_return = exp_dataset_info.max_return * args.target_return_scale
-    best_eval_return = float('-inf')
+    best_eval_indicator = float('-inf')
 
     total_train_losses = []
 
@@ -334,34 +346,22 @@ def adapt(args, model, exp_dataset, exp_dataset_info, checkpoint_dir, best_model
         print('>' * 10, 'Training Information:')
         pprint(train_logs)
 
-        if epoch % args.save_checkpoint_per_epoch == 0:  # save checkpoint
+        if _epoch_due(epoch, args.save_checkpoint_per_epoch, args.num_epochs):
             checkpoint_dir_epoch = os.path.join(checkpoint_dir, str(epoch))
             if not os.path.exists(checkpoint_dir_epoch):
                 os.makedirs(checkpoint_dir_epoch)
             save_model(args, model, checkpoint_dir_epoch)
             print('Checkpoint saved at:', checkpoint_dir_epoch)
 
-        # if epoch % args.eval_per_epoch == 0:
-        #     eval_logs = runner.evaluate_on_AR_Env(args, model, target_return, eval_process_reward_fn) ##########
-        #     episodes_return = eval_logs['episodes_return']
-        #     if best_eval_return < episodes_return:
-        #         best_eval_return = episodes_return
-        #         save_model(args, model, best_model_dir)
-        #         print('Best model saved at:', best_model_dir)
-
-        #     eval_logs['best_return'] = best_eval_return
-        #     print('>' * 10, 'Evaluation Information')
-        #     pprint(eval_logs)
-
-        if epoch % args.eval_per_epoch == 0:
-            eval_logs = runner.evaluate_on_AR_Env(args, model, target_return, eval_process_reward_fn) ##########
-            episodes_return = eval_logs['episodes_return']
-            if best_eval_return < episodes_return:
-                best_eval_return = episodes_return
+        if _epoch_due(epoch, args.eval_per_epoch, args.num_epochs):
+            eval_logs = runner.evaluate_on_AR_Env(args, model, target_return, eval_process_reward_fn)
+            eval_indicator = eval_logs['indicators']
+            if best_eval_indicator < eval_indicator:
+                best_eval_indicator = eval_indicator
                 save_model(args, model, best_model_dir)
                 print('Best model saved at:', best_model_dir)
 
-            eval_logs['best_return'] = best_eval_return
+            eval_logs['best_indicator'] = best_eval_indicator
             print('>' * 10, 'Evaluation Information')
             pprint(eval_logs)
 
@@ -384,9 +384,6 @@ def test(args, model, exp_dataset_info, model_dir, eval_process_reward_fn):
 
     result_dir = Path(config['Ex_config']['res_path'])
     result_dir.mkdir(parents=True, exist_ok=True)
-
-    np.random.seed(0)
-    torch.manual_seed(config['Ex_config']['random_seed'])
 
     save_variable(runner.env.User_Qos_memory, result_dir / 'user_qos')
     for i in range(runner.env.max_user_num):
@@ -530,11 +527,7 @@ def run(args):
                        max_reward=exp_dataset_info.max_reward, 
                        min_reward=exp_dataset_info.min_reward, 
                        scale=args.scale):
-        reward = min(max_reward, max(min_reward, reward))  # bound reward
-        reward_range = max_reward - min_reward
-        if reward_range == 0:
-            return 0.0
-        return (reward - min_reward) / reward_range / scale
+        return _normalize_reward(reward, min_reward, max_reward, scale)
     
     if args.adapt:
         checkpoint_dir = paths.checkpoints[0]
@@ -609,14 +602,22 @@ def parse_args(argv=None):
     parser.add_argument('--scale', type=float, default=cfg.scale)
     parser.add_argument('--use-pre-r', type=int, default=cfg.use_pre_r, choices=[0, 1], help='是否在训练中引入 pre_rs 输入（1=使用，0=关闭）')
 
-    parser.add_argument('--save-checkpoint-per-epoch', type=int, help='saving checkpoint per iteration')
+    parser.add_argument('--save-checkpoint-per-epoch', type=int, help='save a checkpoint every N epochs')
     parser.add_argument('--which-layer', type=int, help='for early stopping (not used in our experiments): specify which layer to stop (layer index starts from 0)', default=-1)
     # other settings
     parser.add_argument('--adapt', action="store_true", help='adapt model')
     parser.add_argument('--test', action="store_true", help='test model')
     parser.add_argument('--model-dir', help='model weight dir for testing')
     parser.add_argument('--result-dir', help='directory for evaluation outputs')
-    parser.add_argument('--ablate-pre-r', action=BooleanOptionalAction, default=False, help='replace pre_r with a constant during evaluation')
+    parser.add_argument(
+        '--ablate-pre-r', dest='ablate_pre_r', action='store_true',
+        help='replace pre_r with a constant during evaluation',
+    )
+    parser.add_argument(
+        '--no-ablate-pre-r', dest='ablate_pre_r', action='store_false',
+        help='keep pre_r unchanged during evaluation',
+    )
+    parser.set_defaults(ablate_pre_r=False)
     parser.add_argument('--pre-r-constant', type=float, default=0.0, help='constant value used when pre_r ablation is enabled')
     parser.add_argument(
         '--device',
@@ -691,8 +692,8 @@ def parse_args(argv=None):
     
     if args.save_checkpoint_per_epoch is None:
         args.save_checkpoint_per_epoch = args.eval_per_epoch
-    if not 0 < args.save_checkpoint_per_epoch <= args.num_epochs:
-        parser.error('--save-checkpoint-per-epoch must be in [1, num_epochs]')
+    if args.save_checkpoint_per_epoch <= 0:
+        parser.error('--save-checkpoint-per-epoch must be positive')
     return args
 
 

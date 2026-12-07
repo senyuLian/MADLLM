@@ -2,15 +2,25 @@ import json
 import os
 import pickle
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import torch
 from transformers import GPT2Config
 
 from config import cfg
 from make_exp_pool import build_experience_pool
 from plm_special.models.gpt2 import GPT2Model
-from run_plm import _resolve_experiment, _select_test_checkpoint, parse_args, run
+from run_plm import (
+    _epoch_due,
+    _normalize_reward,
+    _resolve_experiment,
+    _select_test_checkpoint,
+    adapt,
+    parse_args,
+    run,
+)
 from rw_config import get_config
 from smoke_demo import _synthetic_records
 
@@ -82,6 +92,79 @@ def test_cli_only_still_finds_legacy_checkpoints(output_dirs):
         (legacy / name).mkdir(parents=True)
 
     assert _select_test_checkpoint(args, paths) == legacy / '10'
+
+
+def test_epoch_intervals_include_completed_intervals_and_final_epoch():
+    assert [
+        epoch + 1 for epoch in range(20) if _epoch_due(epoch, 5, 20)
+    ] == [5, 10, 15, 20]
+    assert [
+        epoch + 1 for epoch in range(3) if _epoch_due(epoch, 10, 3)
+    ] == [3]
+    assert parse_args([
+        '--adapt', '--num-epochs', '3', '--eval-per-epoch', '10',
+    ]).save_checkpoint_per_epoch == 10
+
+
+@pytest.mark.parametrize(
+    ('reward', 'expected'),
+    [(-12.0, -0.1), (-2.0, 0.0), (3.0, 0.05), (8.0, 0.1), (18.0, 0.2)],
+)
+def test_reward_normalization_extrapolates_beyond_dataset_range(reward, expected):
+    assert _normalize_reward(reward, min_reward=-2.0, max_reward=8.0, scale=10.0) == pytest.approx(expected)
+
+
+def test_adapt_selects_checkpoint_by_evaluation_indicator(tmp_path, monkeypatch):
+    import run_plm
+
+    class FakeTrainer:
+        def __init__(self, _args, model, **_kwargs):
+            self.model = model
+            self.epoch = 0
+
+        def train_epoch(self):
+            self.epoch += 1
+            with torch.no_grad():
+                self.model.weight.fill_(self.epoch)
+            return {}, [float(self.epoch)]
+
+    class FakeRunner:
+        def __init__(self, **_kwargs):
+            self.results = iter((
+                {'episodes_return': 100.0, 'indicators': 1.0},
+                {'episodes_return': 0.0, 'indicators': 2.0},
+            ))
+
+        def evaluate_on_AR_Env(self, *_args):
+            return next(self.results)
+
+    monkeypatch.setattr(run_plm, 'Trainer', FakeTrainer)
+    monkeypatch.setattr(run_plm, 'Runner', FakeRunner)
+    saved_best_weights = []
+    best_model_dir = tmp_path / 'best'
+
+    def record_save(_args, model, save_dir):
+        if Path(save_dir) == best_model_dir:
+            saved_best_weights.append(float(model.weight.item()))
+
+    monkeypatch.setattr(run_plm, 'save_model', record_save)
+    model = torch.nn.Linear(1, 1, bias=False)
+    args = SimpleNamespace(
+        lr=1e-3, weight_decay=0.0, warmup_steps=0, runtime_config={},
+        grad_accum_steps=1, batch_size=1, grad_norm_clip=1.0,
+        num_epochs=2, eval_per_epoch=1, save_checkpoint_per_epoch=1, gamma=1.0,
+        target_return_scale=1.0, device='cpu',
+    )
+    checkpoint_dir = tmp_path / 'checkpoints'
+    checkpoint_dir.mkdir()
+    adapt(
+        args, model, exp_dataset=None,
+        exp_dataset_info=SimpleNamespace(max_return=1.0),
+        checkpoint_dir=checkpoint_dir, best_model_dir=best_model_dir,
+        eval_process_reward_fn=None,
+    )
+
+    assert saved_best_weights == [1.0, 2.0]
 
 
 def test_profile_trains_and_evaluates_with_matching_snapshots(tmp_path, output_dirs, monkeypatch):
