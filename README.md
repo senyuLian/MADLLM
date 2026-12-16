@@ -144,13 +144,13 @@ pre_r(i) = mean(qos[0:i+1]) - penalty × std(qos[0:i+1])
 | `--plm-type` | 可用 `--plm-size` | LoRA |
 | --- | --- | --- |
 | `gpt2` | `small`, `base`, `large`, `xl` | 支持 |
-| `llama` | `base` | 支持 |
-| `mistral` | `base` | 支持 |
-| `qwen3` | `4b-base`, `8b` | 支持 |
+| `llama` | `3-8b-instruct` | 支持 |
+| `mistral` | `7b-v0.3` | 支持 |
+| `qwen3` | `1.7b-base`, `4b-base`, `8b-base`, `8b` (Instruct) | 支持 |
 | `opt` | `xxs`, `xs`, `small`, `base`, `large` | 支持 |
 | `t5-lm` | `small`, `base`, `large`, `xl` | 支持 |
 
-`size` 是本地目录别名，实际隐藏维度会从模型自身的 `config.json` 读取。Llama 的多卡切分入口为 `--device-out` 和 `--device-mid`。
+`size` 标识模型规模/版本；模型文件保存在下方对应家族的模型名目录中。实际隐藏维度会从模型自身的 `config.json` 读取。Llama 的多卡切分入口为 `--device-out` 和 `--device-mid`。
 
 > Jev 目前仅列在上方研究路线中，尚未成为可用的 `--plm-type`。计划中的接入方式是远程 System One 策略适配器与混合策略，而不是把 Jev 当作本地 Hugging Face/LoRA 权重加载。
 
@@ -193,19 +193,21 @@ downloaded_plms/
 ├── gpt2/
 │   └── small/
 ├── llama/
-│   └── base/
+│   └── llama-3-8b-instruct/
 ├── mistral/
-│   └── base/
+│   └── mistral-7b-v0.3/
 ├── qwen3/
-│   ├── 4b-base/
-│   └── 8b/
+│   ├── qwen3-1.7b-base/
+│   ├── qwen3-4b-base/
+│   ├── qwen3-8b-base/
+│   └── qwen3-8b-instruct/
 ├── opt/
 │   └── xxs/
 └── t5-lm/
     └── small/
 ```
 
-例如，`--plm-type gpt2 --plm-size small` 会读取 `downloaded_plms/gpt2/small/`。目录中至少需要对应模型的 Hugging Face 配置、权重和 tokenizer 文件。
+例如，`--plm-type qwen3 --plm-size 1.7b-base` 会读取 `downloaded_plms/qwen3/qwen3-1.7b-base/`。目录中至少需要对应模型的 Hugging Face 配置、权重和 tokenizer 文件。
 
 ### 3. 准备经验池
 
@@ -250,10 +252,16 @@ python run_plm.py --adapt --exp-pool-path artifacts/exp_pools/exp_pool.pkl --plm
 Llama 示例：
 
 ```bash
-python run_plm.py --adapt --exp-pool-path artifacts/exp_pools/exp_pool.pkl --plm-type llama --plm-size base --rank 128 --device cuda:0 --num-epochs 10 --grad-accum-steps 32
+python run_plm.py --adapt --exp-pool-path artifacts/exp_pools/exp_pool.pkl --plm-type llama --plm-size 3-8b-instruct --rank 128 --device cuda:0 --num-epochs 10 --grad-accum-steps 32
 ```
 
-Qwen3 示例（单卡 LoRA）：
+Qwen3 1.7B Base 示例（单卡 LoRA）：
+
+```bash
+python run_plm.py --adapt --exp-pool-path artifacts/exp_pools/exp_pool.pkl --plm-type qwen3 --plm-size 1.7b-base --rank 8 --device cuda:0 --num-epochs 10 --grad-accum-steps 32
+```
+
+Qwen3 4B Base 示例（单卡 LoRA）：
 
 ```bash
 python run_plm.py --adapt --exp-pool-path artifacts/exp_pools/training_data_2000episodes_high_qos_p0.pkl --plm-type qwen3 --plm-size 4b-base --rank 8 --device cuda:0 --num-epochs 10 --grad-accum-steps 32 --penalty 0.0
@@ -310,7 +318,7 @@ python run_plm.py --test --exp-pool-path artifacts/exp_pools/exp_pool.pkl --plm-
 | `--print-config` | 关闭 | 查看生效参数和输出路径 |
 | `--run-id` | 使用实验 JSON 时自动生成 | 指定运行子目录名称 |
 | `--plm-type` | `gpt2` | 模型家族 |
-| `--plm-size` | `base` | 本地模型目录别名 |
+| `--plm-size` | `base` | 模型规模/版本 |
 | `--rank` | `-1` | `-1` 为全参数微调，正整数为 LoRA rank |
 | `--w` | `20` | 滑动窗口中的智能体决策记录数 |
 | `--gamma` | `1.0` | Reward-to-Go 折扣因子 |

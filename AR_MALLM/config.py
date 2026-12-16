@@ -39,9 +39,22 @@ class Config:
 
     # plm special
     plm_types = ['gpt2', 'llama', 't5-lm', 'opt', 'mistral', 'qwen3']
-    plm_sizes = ['xxs', 'xs', 'small', 'base', 'large', 'xl', 'xxl']  # note that the actual size of plm is dependent on the type of plm. 
-                                                         # for example, for llama, 'base' is 7b, while for gpt2, 'base' is 340M. you can specify it yourself.
+    plm_sizes = ['xxs', 'xs', 'small', 'base', 'large', 'xl', 'xxl']  # Actual sizes depend on the model family.
     plm_dir = str(_repo_dir / 'downloaded_plms')
+    plm_model_dirs = {
+        'llama': {
+            '3-8b-instruct': 'llama-3-8b-instruct',
+        },
+        'mistral': {
+            '7b-v0.3': 'mistral-7b-v0.3',
+        },
+        'qwen3': {
+            '1.7b-base': 'qwen3-1.7b-base',
+            '4b-base': 'qwen3-4b-base',
+            '8b-base': 'qwen3-8b-base',
+            '8b': 'qwen3-8b-instruct',
+        },
+    }
     plm_ft_dir = str(_module_dir / 'data' / 'ft_plms')
     plm_embed_sizes = {
         'gpt2': {
@@ -51,7 +64,7 @@ class Config:
             'xl': 1600,
         },
         'llama': {
-            'base': 4096,
+            '3-8b-instruct': 4096,
         },
         't5-lm': {
             'base': 768,
@@ -60,11 +73,13 @@ class Config:
             'xl': 2048,
         },
         'mistral': {
-            'base': 4096,
+            '7b-v0.3': 4096,
         },
         'qwen3': {
+            '1.7b-base': 2048,
             '4b-base': 2560,
             '8b': 4096,
+            '8b-base': 4096,
         },
         'opt': {
             'large': 5120,
@@ -82,7 +97,7 @@ class Config:
             'xl': 48
         },
         'llama': {
-            'base': 32,
+            '3-8b-instruct': 32,
         },
         't5-lm': { 
             'base': 12,
@@ -91,11 +106,13 @@ class Config:
             'xl': 24
         },
         'mistral': {
-            'base': 32,
+            '7b-v0.3': 32,
         },
         'qwen3': {
+            '1.7b-base': 28,
             '4b-base': 36,
             '8b': 36,
+            '8b-base': 36,
         },
         'opt': {
             'large': 40,

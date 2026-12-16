@@ -94,6 +94,29 @@ def test_cli_only_still_finds_legacy_checkpoints(output_dirs):
     assert _select_test_checkpoint(args, paths) == legacy / '10'
 
 
+@pytest.mark.parametrize(
+    ('plm_type', 'plm_size', 'model_dir'),
+    [
+        ('llama', '3-8b-instruct', 'llama-3-8b-instruct'),
+        ('mistral', '7b-v0.3', 'mistral-7b-v0.3'),
+        ('qwen3', '1.7b-base', 'qwen3-1.7b-base'),
+        ('qwen3', '4b-base', 'qwen3-4b-base'),
+        ('qwen3', '8b-base', 'qwen3-8b-base'),
+        ('qwen3', '8b', 'qwen3-8b-instruct'),
+    ],
+)
+def test_pretrained_path_uses_canonical_model_directory(
+    tmp_path, monkeypatch, plm_type, plm_size, model_dir,
+):
+    model_root = tmp_path / 'downloaded_plms'
+    monkeypatch.setattr(cfg, 'plm_dir', str(model_root))
+
+    args = parse_args(['--plm-type', plm_type, '--plm-size', plm_size])
+    paths = _resolve_experiment(args)
+
+    assert paths.pretrained == model_root / plm_type / model_dir
+
+
 def test_legacy_results_use_the_shared_results_directory():
     config = get_config(cfg._module_dir / 'config.json')
     expected = (

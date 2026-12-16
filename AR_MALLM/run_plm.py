@@ -191,10 +191,11 @@ def _resolve_experiment(args):
     if args.model_dir is not None:
         args.model_dir = str(Path(args.model_dir).expanduser().resolve())
 
+    model_dir = cfg.plm_model_dirs.get(args.plm_type, {}).get(args.plm_size, args.plm_size)
     environment['Ex_config']['res_path'] = str(results_dir)
     args.runtime_config = environment
     return SimpleNamespace(
-        pretrained=Path(cfg.plm_dir) / args.plm_type / args.plm_size,
+        pretrained=Path(cfg.plm_dir) / args.plm_type / model_dir,
         models_dir=models_dir,
         results_dir=results_dir,
         checkpoints=tuple(path / f'early_stop_{args.which_layer}_checkpoint' for path in model_dirs),

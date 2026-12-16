@@ -129,7 +129,7 @@ def _checkpoint_dtype_kwargs(model_config):
 def create_device_map_for_llama(device_input_side: str, device_output_side: str, device_middle_side: str=None):
     """
     Create device map for llama. The device map is used to evenly split the llama model into two/three parts on two devices.
-    Currently only supoort llama-7b. We may consider to add support for more versions of llama.
+    Currently configured for the 32-layer Llama 3 8B checkpoint.
     :param device_input_side: The device for the split of model that receives the input (e.g., 'cuda:0').
     :param device_output_side: The device for the split of model that produces the output (e.g., 'cuda:1'). 
     :param device_input_side: The device for the split of model that lies in the middle (e.g., 'cuda:2').
@@ -142,7 +142,7 @@ def create_device_map_for_llama(device_input_side: str, device_output_side: str,
         device_list = [device_input_side, device_output_side]
     else:
         device_list = [device_input_side, device_middle_side, device_output_side]
-    for i in range(32):  # llama-7b has 32 transformer blocks
+    for i in range(32):  # Llama 3 8B has 32 transformer blocks.
         device_map[f'layers.{i}'] = device_list[i // math.ceil(32 / len(device_list))]
     device_map['norm'] = device_output_side
     return device_map

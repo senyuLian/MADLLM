@@ -20,10 +20,10 @@ python run_plm.py --adapt --exp-pool-path artifacts/exp_pools/exp_pool.pkl --plm
 python run_plm.py --test --exp-pool-path artifacts/exp_pools/exp_pool.pkl --plm-type gpt2 --plm-size small --rank 8 --model-dir "data/ft_plms/.../early_stop_-1_checkpoint/9" --device cuda:0
 ```
 
-本地模型路径固定为：
+本地模型路径按模型家族和配置中的模型目录名解析：
 
 ```text
-../downloaded_plms/<plm-type>/<plm-size>/
+../downloaded_plms/<plm-type>/<model-name-and-size>/
 ```
 
 默认经验池路径为：

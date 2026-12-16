@@ -2,7 +2,7 @@
   "env_config": "../config.json",
   "exp_pool_path": "../artifacts/exp_pools/exp_pool.pkl",
   "plm_type": "llama",
-  "plm_size": "base",
+  "plm_size": "3-8b-instruct",
   "rank": 128,
   "w": 20,
   "gamma": 1.0,
