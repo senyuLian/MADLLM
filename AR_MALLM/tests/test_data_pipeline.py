@@ -294,6 +294,23 @@ def test_joint_experience_builder_rejects_missing_client_decisions():
         build_joint_experience_data([record], config)
 
 
+def test_joint_experience_builder_rejects_zero_initial_action():
+    config = {
+        'env_config': {'n_agent': 1},
+        'agent_config': {'n_action': 16, 'n_obs': 24},
+        'RL_config': {'max_seq_length': 1},
+        'AR_env_config': {
+            'max_user_num': 1,
+            'user_arrive_time': [0],
+            'user_active_time': 1,
+            'init_actions': [0],
+        },
+    }
+
+    with pytest.raises(ValueError, match=r'init_actions must be in \[1, 15\]'):
+        build_joint_experience_data([{}], config)
+
+
 def test_environment_waits_for_step_queries_before_reward_is_ready():
     env = object.__new__(Env)
     env.max_t_ep = 2

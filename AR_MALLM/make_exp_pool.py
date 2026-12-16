@@ -176,8 +176,8 @@ def build_joint_experience_data(records, config):
     ]
     if len(init_actions) != num_agents:
         raise ValueError('init_actions must contain one action per client')
-    if any(action < 0 or action >= num_actions for action in init_actions):
-        raise ValueError(f'init_actions must be in [0, {num_actions - 1}]')
+    if any(action < 1 or action >= num_actions for action in init_actions):
+        raise ValueError(f'init_actions must be in [1, {num_actions - 1}]')
 
     records_by_episode = defaultdict(dict)
     required = {
