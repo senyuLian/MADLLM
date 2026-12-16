@@ -6,6 +6,39 @@ import numpy as np
 from plm_special.utils.utils import isolated_random_seed
 from AR_env.AR_env_rl import Env
 
+
+def sample_joint_actions(
+    env,
+    model,
+    observations,
+    target_return,
+    timestep,
+    initial_actions,
+    clear_new_users=False,
+):
+    active_mask = np.asarray([
+        user.active_flag and not user.stop_flag
+        for user in env.Users
+    ], dtype=np.bool_)
+    forced_actions = {
+        user_id: initial_actions[user_id]
+        for user_id in env.newest_arrive_user
+        if active_mask[user_id]
+    }
+    actions = model.sample_joint(
+        observations,
+        active_mask,
+        target_return,
+        timestep,
+        forced_actions=forced_actions,
+    )
+    if clear_new_users:
+        for user_id in list(env.newest_arrive_user):
+            if (env.sys_time - update_time) in env.stage_time:
+                env.newest_arrive_user.remove(user_id)
+    return actions
+
+
 class Runner:
     def __init__(self, config=None):
         self.config = config if config is not None else get_config('config')
@@ -78,37 +111,45 @@ class Runner:
                     and is_stage_time
                 ):
                     obs = self.env.get_obs()
-                    for user_id in range(self.env.max_user_num):
-                        user = self.env.Users[user_id]                   
-                        # 跳过新到达用户（已经处理过）
-                        if user_id in self.env.newest_arrive_user:
-                            continue                     
-                        # 跳过不活跃用户
-                        if not user.active_flag or user.stop_flag:
-                            continue                    
-                        # 为活跃用户生成动作
-                        user_obs = obs[user_id].float().unsqueeze(0).unsqueeze(0) #使用系统时间，不需要自己传时间参数
-                        pre_r = self.env.get_tp_pre_add_r(self.t_ep - 1, user_id) if self.t_ep > 0 else 0
-                        if getattr(args, 'ablate_pre_r', False):
-                            pre_r = args.pre_r_constant
-                        user_action = model.sample(user_id, pre_r, user_obs, target_return, self.t_ep)
-                        actions[0][user_id] = user_action
-                    for user_id in list(self.env.newest_arrive_user): #处理新到达的用户
-                        initial_action = self.config['AR_env_config']['init_actions'][user_id]
-                        pre_r = self.env.get_tp_pre_add_r(self.t_ep - 1, user_id) if self.t_ep > 0 else 0
-                        if getattr(args, 'ablate_pre_r', False):
-                            pre_r = args.pre_r_constant
-                        user_obs = obs[user_id].float().unsqueeze(0).unsqueeze(0)
-                        actions[0][user_id] = model.sample(
-                            user_id,
-                            pre_r,
-                            user_obs,
+                    if getattr(args, 'joint', False):
+                        actions[0] = sample_joint_actions(
+                            self.env,
+                            model,
+                            obs,
                             target_return,
                             self.t_ep,
-                            forced_action=initial_action,
+                            self.config['AR_env_config']['init_actions'],
+                            clear_new_users=True,
                         )
-                        if (self.env.sys_time - update_time) in self.env.stage_time:
-                            self.env.newest_arrive_user.remove(user_id)
+                    else:
+                        for user_id in range(self.env.max_user_num):
+                            user = self.env.Users[user_id]
+                            if user_id in self.env.newest_arrive_user:
+                                continue
+                            if not user.active_flag or user.stop_flag:
+                                continue
+                            user_obs = obs[user_id].float().unsqueeze(0).unsqueeze(0)
+                            pre_r = self.env.get_tp_pre_add_r(self.t_ep - 1, user_id) if self.t_ep > 0 else 0
+                            if getattr(args, 'ablate_pre_r', False):
+                                pre_r = args.pre_r_constant
+                            user_action = model.sample(user_id, pre_r, user_obs, target_return, self.t_ep)
+                            actions[0][user_id] = user_action
+                        for user_id in list(self.env.newest_arrive_user):
+                            initial_action = self.config['AR_env_config']['init_actions'][user_id]
+                            pre_r = self.env.get_tp_pre_add_r(self.t_ep - 1, user_id) if self.t_ep > 0 else 0
+                            if getattr(args, 'ablate_pre_r', False):
+                                pre_r = args.pre_r_constant
+                            user_obs = obs[user_id].float().unsqueeze(0).unsqueeze(0)
+                            actions[0][user_id] = model.sample(
+                                user_id,
+                                pre_r,
+                                user_obs,
+                                target_return,
+                                self.t_ep,
+                                forced_action=initial_action,
+                            )
+                            if (self.env.sys_time - update_time) in self.env.stage_time:
+                                self.env.newest_arrive_user.remove(user_id)
 
                     self.env.register_reward_step(self.t_ep)
                     for user in self.env.Users: ###更新用户对象
@@ -127,21 +168,28 @@ class Runner:
                 ):
 
                     obs = self.env.get_obs()
-                    for user_id in range(self.env.max_user_num):
-                        user = self.env.Users[user_id]                   
-                        # 跳过新到达用户（已经处理过）
-                        if user_id in self.env.newest_arrive_user:
-                            continue                     
-                        # 跳过不活跃用户
-                        if not user.active_flag or user.stop_flag:
-                            continue                    
-                        # 为活跃用户生成动作
-                        user_obs = obs[user_id].float().unsqueeze(0).unsqueeze(0) #使用系统时间，不需要自己传时间参数
-                        pre_r = self.env.get_tp_pre_add_r(self.t_ep - 1, user_id) if self.t_ep > 0 else 0
-                        if getattr(args, 'ablate_pre_r', False):
-                            pre_r = args.pre_r_constant
-                        user_action = model.sample(user_id, pre_r, user_obs, target_return, self.t_ep)
-                        actions[0][user_id] = user_action
+                    if getattr(args, 'joint', False):
+                        actions[0] = sample_joint_actions(
+                            self.env,
+                            model,
+                            obs,
+                            target_return,
+                            self.t_ep,
+                            self.config['AR_env_config']['init_actions'],
+                        )
+                    else:
+                        for user_id in range(self.env.max_user_num):
+                            user = self.env.Users[user_id]
+                            if user_id in self.env.newest_arrive_user:
+                                continue
+                            if not user.active_flag or user.stop_flag:
+                                continue
+                            user_obs = obs[user_id].float().unsqueeze(0).unsqueeze(0)
+                            pre_r = self.env.get_tp_pre_add_r(self.t_ep - 1, user_id) if self.t_ep > 0 else 0
+                            if getattr(args, 'ablate_pre_r', False):
+                                pre_r = args.pre_r_constant
+                            user_action = model.sample(user_id, pre_r, user_obs, target_return, self.t_ep)
+                            actions[0][user_id] = user_action
                     self.env.register_reward_step(self.t_ep)
                     for user in self.env.Users:
                         if user.stop_flag is False and user.active_flag is True:

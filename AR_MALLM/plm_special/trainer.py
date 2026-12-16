@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from torch.utils.data import DataLoader
 
 from config import cfg
+from plm_special.data.dataset import JointExperienceDataset
 from plm_special.utils.utils import process_batch
 
 
@@ -27,6 +28,7 @@ class Trainer:
         self.grad_accum_steps = grad_accum_steps
         self.grad_norm_clip = grad_norm_clip
         self.lr_scheduler = lr_scheduler
+        self.joint = isinstance(exp_dataset, JointExperienceDataset)
         
         self.exp_dataset_info = SimpleNamespace(**exp_dataset.exp_dataset_info)
         self.dataloader = DataLoader(
@@ -71,6 +73,21 @@ class Trainer:
         return logs, train_losses
 
     def train_step(self, batch):
+        if self.joint:
+            states, actions, returns, timesteps, active_mask, policy_mask = batch
+            states = states.to(self.device, dtype=torch.float32)
+            actions = actions.to(self.device, dtype=torch.long)
+            returns = returns.to(self.device, dtype=torch.float32)
+            timesteps = timesteps.to(self.device, dtype=torch.long)
+            active_mask = active_mask.to(self.device, dtype=torch.bool)
+            policy_mask = policy_mask.to(self.device, dtype=torch.bool)
+            if not policy_mask.any():
+                raise ValueError('joint training window contains no policy-selected actions')
+
+            actions_pred = self.model(
+                states, actions, returns, timesteps, active_mask
+            )
+            return self.loss_fn(actions_pred[policy_mask], actions[policy_mask])
         
         agent_ids, pre_rs, states, actions, returns, timesteps, labels = process_batch(batch, device=self.device)
 

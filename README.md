@@ -231,6 +231,16 @@ python make_exp_pool.py --input-pattern "path/to/training_data*.json" --output "
 | `pre_r` | 否 | 已提供时直接使用，否则由转换脚本重建 |
 | `agent_active` | 否 | 缺省为 `true` |
 
+如需为多客户端联合策略重建时刻级数据集，可从 `AR_MALLM/` 运行：
+
+```bash
+python make_exp_pool.py --joint
+```
+
+默认读取 `artifacts/exp_pools/training_data_2000episodes_high_qos_p0.json`，输出到独立文件 `artifacts/exp_pools/training_data_2000episodes_high_qos_p0_joint.pkl`，不会覆盖旧经验池。联合数据按 episode 保存 90 个环境时刻，每个时刻包含五客户端的 `states[5, 24]`、`actions[5]`、活跃掩码、强制初始化动作掩码、团队奖励和客户端奖励；**不包含或重建 `pre_r`**。活跃客户端的初始动作有两步被旧采集逻辑强制设为配置值，因此这两步会从 `policy_mask` 中排除。已有输出文件时需显式传 `--overwrite` 才会替换。
+
+联合模式下，每个时间步先把全部客户端观测送入同一 PLM 序列，再由五个并行动作头分别预测客户端动作（logits 为 `[batch, time, 5, 16]`）；不会把 `16^5` 个动作组合当成一个类别。训练按环境步计算团队奖励 RTG，并只对活跃且非强制的客户端动作计算交叉熵。仿真时每个环境步调用一次联合策略，非活跃客户端动作置 0，新到达客户端仍执行数据采集中的两步强制初始化动作。
+
 也可以下载原项目提供的预构建经验池：[`AR_exp_pool_coma_90_0std_dta_2000.pkl`](https://pan.quark.cn/s/83d038fdc923)（提取码：`zXFN`），并放到默认位置：
 
 ```text
@@ -254,6 +264,15 @@ Llama 示例：
 ```bash
 python run_plm.py --adapt --exp-pool-path artifacts/exp_pools/exp_pool.pkl --plm-type llama --plm-size 3-8b-instruct --rank 128 --device cuda:0 --num-epochs 10 --grad-accum-steps 32
 ```
+
+联合策略的 Llama 3 8B Instruct 训练与评估示例（默认读取上面生成的联合数据集；联合模型自动关闭 `pre_r`，并写入独立的 `_joint` 实验目录）：
+
+```bash
+python run_plm.py --joint --adapt --plm-type llama --plm-size 3-8b-instruct --rank 128 --device cuda:0 --num-epochs 10 --grad-accum-steps 32 --penalty 0.0
+python run_plm.py --joint --test --plm-type llama --plm-size 3-8b-instruct --rank 128 --device cuda:0 --num-epochs 10 --penalty 0.0
+```
+
+对 `p0` 数据集进行对照时，训练评估的环境 `--penalty` 也应设为 `0.0`；该参数影响仿真环境的奖励/公平性指标，不会重写离线数据中的奖励。
 
 Qwen3 1.7B Base 示例（单卡 LoRA）：
 
@@ -316,16 +335,18 @@ python run_plm.py --test --exp-pool-path artifacts/exp_pools/exp_pool.pkl --plm-
 | `--config` | 无 | 读取实验 JSON |
 | `--env-config` | `config.json` | 选择 AR 场景配置 |
 | `--print-config` | 关闭 | 查看生效参数和输出路径 |
+| `--joint` | 关闭 | 使用每环境时刻并行预测客户端动作的联合策略 |
+| `--exp-pool-path` | 随策略模式选择 | 指定串行经验池或联合数据集路径 |
 | `--run-id` | 使用实验 JSON 时自动生成 | 指定运行子目录名称 |
 | `--plm-type` | `gpt2` | 模型家族 |
 | `--plm-size` | `base` | 模型规模/版本 |
 | `--rank` | `-1` | `-1` 为全参数微调，正整数为 LoRA rank |
-| `--w` | `20` | 滑动窗口中的智能体决策记录数 |
+| `--w` | `20` | 滑动窗口长度；联合模式下按环境时刻计数 |
 | `--gamma` | `1.0` | Reward-to-Go 折扣因子 |
 | `--scale` | `1000` | 训练回报缩放系数 |
 | `--target-return-scale` | `1.0` | 测试初始目标回报相对数据集最大 RTG 的倍数 |
 | `--penalty` | 场景配置值（默认场景为 `0.5`） | 覆盖公平性标准差惩罚系数 |
-| `--use-pre-r` | `1` | 是否把 `pre_r` 编码为输入令牌 |
+| `--use-pre-r` | `1` | 串行模式是否输入 `pre_r`；联合模式始终关闭 |
 | `--num-epochs` | `80` | 训练轮数 |
 | `--batch-size` | `1` | 当前策略固定每批一个训练窗口 |
 | `--grad-accum-steps` | `32` | 梯度累积步数 |
@@ -371,7 +392,7 @@ MADLLM/
 └── AR_MALLM/
     ├── config.json               # AR 环境与传统 RL 配置
     ├── config.py                 # LLM 训练默认值和路径
-    ├── make_exp_pool.py          # JSON 轨迹 → ExperiencePool
+    ├── make_exp_pool.py          # JSON 轨迹 → ExperiencePool 或联合时刻数据集
     ├── run_plm.py                # 训练/测试统一入口
     ├── smoke_demo.py             # 无外部资产的 CPU 端到端演示
     ├── AR_env/                   # AR/MEC 仿真环境与轨迹采集

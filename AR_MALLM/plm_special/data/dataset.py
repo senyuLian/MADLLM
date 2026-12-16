@@ -253,3 +253,165 @@ class ExperienceDataset(Dataset):
             'min_timestep': min(self.timesteps),
             'max_timestep': max(self.timesteps),
         })
+
+
+class JointExperienceDataset(Dataset):
+    """Fixed-length windows over per-episode joint client trajectories."""
+
+    def __init__(self, joint_data, gamma=1.0, scale=10, max_length=30, sample_step=None):
+        if joint_data.get('format') != 'joint-abrl-v1':
+            raise ValueError('unsupported joint experience data format')
+        if not 0 <= gamma <= 1:
+            raise ValueError('gamma must be between 0 and 1')
+        if scale <= 0:
+            raise ValueError('scale must be positive')
+        if max_length <= 0:
+            raise ValueError('max_length must be positive')
+        if sample_step is None:
+            sample_step = max_length
+        if sample_step <= 0:
+            raise ValueError('sample_step must be positive')
+
+        self.metadata = joint_data['metadata']
+        self.episodes = joint_data['episodes']
+        if not self.episodes:
+            raise ValueError('joint experience data has no episodes')
+
+        self.num_steps = int(self.metadata['num_steps'])
+        self.num_agents = int(self.metadata['num_agents'])
+        self.num_actions = int(self.metadata['num_actions'])
+        self.state_dim = int(self.metadata['state_dim'])
+        if self.metadata.get('pre_r_included') is not False:
+            raise ValueError('joint experience data must not include pre_r')
+        if len(self.episodes) != self.metadata['num_episodes']:
+            raise ValueError('joint episode count does not match metadata')
+
+        self.gamma = gamma
+        self.scale = scale
+        self.max_length = max_length
+        self.sample_step = sample_step
+        self.exp_dataset_info = {
+            'num_episodes': len(self.episodes),
+            'num_agents': self.num_agents,
+            'num_actions': self.num_actions,
+            'state_dim': self.state_dim,
+            'max_timestep': self.num_steps - 1,
+            'min_timestep': 0,
+        }
+
+        self.normalized_rewards = []
+        self.returns = []
+        all_rewards = []
+        active_actions = []
+        episode_ids = set()
+        for episode in self.episodes:
+            episode_id = int(episode['episode_id'])
+            if episode_id in episode_ids:
+                raise ValueError(f'duplicate joint episode id: {episode_id}')
+            episode_ids.add(episode_id)
+
+            states = np.asarray(episode['states'])
+            actions = np.asarray(episode['actions'])
+            active_mask = np.asarray(episode['active_mask'], dtype=np.bool_)
+            forced_mask = np.asarray(episode['forced_action_mask'], dtype=np.bool_)
+            policy_mask = np.asarray(episode['policy_mask'], dtype=np.bool_)
+            team_rewards = np.asarray(episode['team_rewards'], dtype=np.float64)
+            client_rewards = np.asarray(episode['client_rewards'], dtype=np.float64)
+            dones = np.asarray(episode['dones'], dtype=np.bool_)
+
+            if states.shape != (self.num_steps, self.num_agents, self.state_dim):
+                raise ValueError(f'episode {episode_id} has invalid state shape: {states.shape}')
+            if actions.shape != (self.num_steps, self.num_agents):
+                raise ValueError(f'episode {episode_id} has invalid action shape: {actions.shape}')
+            if any(
+                mask.shape != (self.num_steps, self.num_agents)
+                for mask in (active_mask, forced_mask, policy_mask)
+            ):
+                raise ValueError(f'episode {episode_id} has invalid action mask shape')
+            if team_rewards.shape != (self.num_steps,):
+                raise ValueError(f'episode {episode_id} has invalid team reward shape')
+            if client_rewards.shape != (self.num_steps, self.num_agents):
+                raise ValueError(f'episode {episode_id} has invalid client reward shape')
+            if dones.shape != (self.num_steps,) or not dones[-1] or dones[:-1].any():
+                raise ValueError(f'episode {episode_id} must terminate at its final timestep')
+            if not np.isfinite(states).all():
+                raise ValueError(f'episode {episode_id} states must be finite')
+            if not np.isfinite(team_rewards).all() or not np.isfinite(client_rewards).all():
+                raise ValueError(f'episode {episode_id} rewards must be finite')
+            if not np.equal(actions, np.floor(actions)).all():
+                raise ValueError(f'episode {episode_id} actions must be integer class ids')
+            if not np.array_equal(policy_mask, active_mask & ~forced_mask):
+                raise ValueError(f'episode {episode_id} has inconsistent policy mask')
+            if not np.all(actions[~active_mask] == 0):
+                raise ValueError(f'episode {episode_id} inactive actions must use class 0')
+            if active_mask.any() and not np.all(
+                (actions[active_mask] >= 1) & (actions[active_mask] < self.num_actions)
+            ):
+                raise ValueError(f'episode {episode_id} active action is outside the valid range')
+            if policy_mask.any():
+                active_actions.extend(actions[policy_mask].astype(np.int64).tolist())
+            all_rewards.extend(team_rewards.tolist())
+
+        raw_rewards = np.asarray(all_rewards, dtype=np.float64)
+        min_reward = float(raw_rewards.min())
+        max_reward = float(raw_rewards.max())
+        reward_range = max_reward - min_reward
+        for episode in self.episodes:
+            rewards = np.asarray(episode['team_rewards'], dtype=np.float64)
+            if reward_range == 0:
+                normalized = np.zeros_like(rewards)
+            else:
+                normalized = (rewards - min_reward) / reward_range
+            self.normalized_rewards.append(normalized)
+            self.returns.append(np.asarray(
+                discount_returns(normalized.tolist(), self.gamma, self.scale),
+                dtype=np.float32,
+            ))
+
+        if not active_actions:
+            raise ValueError('joint experience data has no trainable client actions')
+        self.exp_dataset_info.update({
+            'min_action': min(active_actions),
+            'max_action': max(active_actions),
+            'min_reward': min_reward,
+            'max_reward': max_reward,
+            'min_return': min(float(values.min()) for values in self.returns),
+            'max_return': max(float(values.max()) for values in self.returns),
+        })
+        self.dataset_windows = self._build_windows()
+
+    def __len__(self):
+        return len(self.dataset_windows)
+
+    def __getitem__(self, index):
+        episode_index, start, end = self.dataset_windows[index]
+        episode = self.episodes[episode_index]
+        return (
+            np.asarray(episode['states'][start:end], dtype=np.float32),
+            np.asarray(episode['actions'][start:end], dtype=np.int64),
+            self.returns[episode_index][start:end],
+            np.arange(start, end, dtype=np.int64),
+            np.asarray(episode['active_mask'][start:end], dtype=np.bool_),
+            np.asarray(episode['policy_mask'][start:end], dtype=np.bool_),
+        )
+
+    def _build_windows(self):
+        windows = []
+        for episode_index in range(len(self.episodes)):
+            if self.num_steps < self.max_length:
+                continue
+            last_start = self.num_steps - self.max_length
+            starts = list(range(0, last_start + 1, self.sample_step))
+            if starts[-1] != last_start:
+                starts.append(last_start)
+            windows.extend(
+                (episode_index, start, start + self.max_length)
+                for start in starts
+            )
+
+        if not windows:
+            raise ValueError(
+                f'no episode is long enough for max_length={self.max_length}; '
+                f'longest episode has {self.num_steps} timesteps'
+            )
+        return windows

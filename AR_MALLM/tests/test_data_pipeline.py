@@ -1,14 +1,16 @@
 import random
 from types import SimpleNamespace
 import numpy as np
+import pytest
 import torch
 
 from config import cfg
-from make_exp_pool import build_experience_pool
+from make_exp_pool import build_experience_pool, build_joint_experience_data
 from AR_env.AR_env_rl import Env
 from AR_env.episode_batch import Episode_Batch
 from plm_special.evaluate import Runner
-from plm_special.data.dataset import ExperienceDataset
+from plm_special.test import test_on_env
+from plm_special.data.dataset import ExperienceDataset, JointExperienceDataset
 from plm_special.data.exp_pool import ExperiencePool
 from plm_special.models.rl_policy import OfflineRLPolicy
 from plm_special.models.state_encoder import UserObsEncoder
@@ -179,6 +181,119 @@ def test_experience_pool_builder_preserves_online_pre_r():
     assert pool.pre_rs == [0.25, 0.0]
 
 
+def test_joint_experience_builder_groups_clients_and_masks_bootstrap_actions():
+    config = {
+        'env_config': {'n_agent': 2},
+        'agent_config': {'n_action': 16, 'n_obs': 24},
+        'RL_config': {'max_seq_length': 6},
+        'AR_env_config': {
+            'max_user_num': 2,
+            'user_arrive_time': [0, 2000],
+            'user_active_time': 4,
+            'init_actions': [1, 1],
+        },
+    }
+    records = []
+    for timestep in range(6):
+        for agent_id, arrival in enumerate((0, 2)):
+            if not arrival <= timestep < arrival + 4:
+                continue
+            is_forced = timestep - arrival < 2
+            records.append({
+                'episode': 0,
+                'step': timestep,
+                'agent_id': agent_id,
+                'obs': _state(float(timestep + agent_id)),
+                'agent_action': 1 if is_forced else agent_id + 3,
+                'agent_active': True,
+                'agent_reward': float(agent_id + timestep),
+                'reward': float(timestep + 1),
+                'timestamp': timestep * 1000,
+            })
+
+    data = build_joint_experience_data(records, config)
+    episode = data['episodes'][0]
+
+    assert data['format'] == 'joint-abrl-v1'
+    assert episode['states'].shape == (6, 2, 24)
+    assert episode['actions'].shape == (6, 2)
+    assert episode['actions'].tolist() == [
+        [1, 0],
+        [1, 0],
+        [3, 1],
+        [3, 1],
+        [0, 4],
+        [0, 4],
+    ]
+    assert episode['active_mask'].tolist() == [
+        [True, False],
+        [True, False],
+        [True, True],
+        [True, True],
+        [False, True],
+        [False, True],
+    ]
+    assert episode['forced_action_mask'].tolist() == [
+        [True, False],
+        [True, False],
+        [False, True],
+        [False, True],
+        [False, False],
+        [False, False],
+    ]
+    assert episode['policy_mask'].tolist() == [
+        [False, False],
+        [False, False],
+        [True, False],
+        [True, False],
+        [False, True],
+        [False, True],
+    ]
+
+    dataset = JointExperienceDataset(
+        data, gamma=1.0, scale=1.0, max_length=3, sample_step=2
+    )
+    states, actions, returns, timesteps, active, policy = dataset[1]
+    assert len(dataset) == 3
+    assert states.shape == (3, 2, 24)
+    assert actions.shape == active.shape == policy.shape == (3, 2)
+    assert timesteps.tolist() == [2, 3, 4]
+    assert returns[0] == pytest.approx(2.8)
+    assert policy.tolist() == [[True, False], [True, False], [False, True]]
+    assert episode['team_rewards'].tolist() == [1, 2, 3, 4, 5, 6]
+    assert episode['dones'].tolist() == [False, False, False, False, False, True]
+    assert data['metadata']['pre_r_included'] is False
+    assert all('pre_r' not in transition for transition in data['episodes'])
+
+
+def test_joint_experience_builder_rejects_missing_client_decisions():
+    config = {
+        'env_config': {'n_agent': 1},
+        'agent_config': {'n_action': 16, 'n_obs': 24},
+        'RL_config': {'max_seq_length': 2},
+        'AR_env_config': {
+            'max_user_num': 1,
+            'user_arrive_time': [0],
+            'user_active_time': 2,
+            'init_actions': [1],
+        },
+    }
+    record = {
+        'episode': 0,
+        'step': 0,
+        'agent_id': 0,
+        'obs': _state(),
+        'agent_action': 1,
+        'agent_active': True,
+        'agent_reward': 0.0,
+        'reward': 1.0,
+        'timestamp': 0,
+    }
+
+    with pytest.raises(ValueError, match='missing \\[1\\]'):
+        build_joint_experience_data([record], config)
+
+
 def test_environment_waits_for_step_queries_before_reward_is_ready():
     env = object.__new__(Env)
     env.max_t_ep = 2
@@ -268,6 +383,64 @@ def test_evaluator_drains_environment_and_finalizes_all_reward_steps():
     assert runner.env.realstopflag
     assert result['episodes_len'] == 4
     assert np.isclose(result['sum'], sum(query[1] for query in runner.env.User_Qos_memory))
+
+
+def test_joint_evaluator_calls_policy_once_per_environment_timestep():
+    config = get_config(cfg._module_dir / 'config.json')
+    config['env_config']['n_agent'] = 1
+    config['AR_env_config']['max_user_num'] = 1
+    config['AR_env_config']['user_arrive_time'] = [0]
+    config['AR_env_config']['fixed_band'] = [60000]
+    config['AR_env_config']['user_active_time'] = 4
+    config['AR_env_config']['user_band_trace'] = 'fix'
+    config['RL_config']['max_seq_length'] = 4
+
+    class JointFixedPolicy:
+        def __init__(self):
+            self.calls = []
+
+        def clear_dq(self):
+            pass
+
+        def eval(self):
+            pass
+
+        def sample_joint(self, observations, active_mask, target_return, timestep, forced_actions):
+            self.calls.append((observations.shape, active_mask.tolist(), timestep, forced_actions))
+            return np.asarray([
+                forced_actions.get(0, 1) if active_mask[0] else 0
+            ])
+
+    policy = JointFixedPolicy()
+    runner = Runner(config)
+    result = runner.evaluate_on_AR_Env(
+        SimpleNamespace(seed=7, gamma=1.0, joint=True),
+        policy,
+        target_return=0.1,
+    )
+
+    assert runner.env.is_drained()
+    assert result['episodes_len'] == 4
+    assert len(policy.calls) == 4
+    assert [call[2] for call in policy.calls] == [0, 1, 2, 3]
+    forced_action = config['AR_env_config']['init_actions'][0]
+    assert [call[3] for call in policy.calls[:2]] == [
+        {0: forced_action},
+        {0: forced_action},
+    ]
+
+    standalone_policy = JointFixedPolicy()
+    standalone_runner = test_on_env(config)
+    standalone_runner.evaluate_on_AR_Env(
+        SimpleNamespace(seed=7, gamma=1.0, joint=True),
+        standalone_policy,
+        target_return=0.1,
+    )
+    assert len(standalone_policy.calls) == 4
+    assert [call[3] for call in standalone_policy.calls[:2]] == [
+        {0: forced_action},
+        {0: forced_action},
+    ]
 
 
 def test_isolated_random_seed_restores_training_random_states():

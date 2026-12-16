@@ -5,6 +5,7 @@ from peft import get_peft_model_state_dict
 from transformers import GPT2Config
 
 from plm_special.models.gpt2 import GPT2Model
+from plm_special.models.joint_rl_policy import JointOfflineRLPolicy
 from plm_special.models.low_rank import peft_model
 from plm_special.models.rl_policy import OfflineRLPolicy
 from plm_special.models.state_encoder import UserObsEncoder
@@ -31,6 +32,31 @@ def _policy(max_ep_len, rank=2):
         max_length=1,
         max_ep_len=max_ep_len,
         device='cpu',
+    )
+
+
+def _joint_policy(max_ep_len, rank=0):
+    config = GPT2Config(
+        vocab_size=32,
+        n_positions=128,
+        n_ctx=128,
+        n_embd=8,
+        n_layer=1,
+        n_head=2,
+    )
+    plm = GPT2Model(config)
+    if rank > 0:
+        plm = peft_model(plm, 'gpt2', rank=rank)
+    return JointOfflineRLPolicy(
+        state_feature_dim=2,
+        bitrate_levels=16,
+        state_encoder=UserObsEncoder(n_obs=24, n_action=16, embed_dim=2),
+        plm=plm,
+        plm_embed_size=8,
+        max_length=2,
+        max_ep_len=max_ep_len,
+        device='cpu',
+        num_agents=5,
     )
 
 
@@ -125,3 +151,49 @@ def test_full_checkpoint_preserves_larger_runtime_timestep_embedding(tmp_path):
         source.embed_timestep.weight,
     )
     assert torch.equal(restored.action_head.weight, source.action_head.weight)
+
+
+def test_joint_full_checkpoint_preserves_parallel_action_modules(tmp_path):
+    args = SimpleNamespace(rank=-1)
+    source = _joint_policy(max_ep_len=2)
+    with torch.no_grad():
+        source.embed_active.weight.fill_(0.25)
+        source.embed_action_query.weight.fill_(-0.5)
+        source.action_head.weight.fill_(0.75)
+    save_model(args, source, tmp_path)
+
+    restored = _joint_policy(max_ep_len=5)
+    load_model(args, restored, tmp_path)
+
+    assert restored.embed_timestep.num_embeddings == 6
+    assert torch.equal(restored.embed_active.weight, source.embed_active.weight)
+    assert torch.equal(restored.embed_action_query.weight, source.embed_action_query.weight)
+    assert torch.equal(restored.action_head.weight, source.action_head.weight)
+
+
+def test_joint_lora_checkpoint_preserves_parallel_action_modules(tmp_path):
+    args = SimpleNamespace(rank=2)
+    source = _joint_policy(max_ep_len=2, rank=2)
+    with torch.no_grad():
+        source.embed_active.weight.fill_(0.25)
+        source.embed_action_query.weight.fill_(-0.5)
+        source.action_head.weight.fill_(0.75)
+        for name, parameter in source.plm.named_parameters():
+            if 'lora_' in name:
+                parameter.fill_(0.125)
+    expected_adapter = {
+        key: value.detach().clone()
+        for key, value in get_peft_model_state_dict(source.plm).items()
+    }
+    save_model(args, source, tmp_path)
+
+    restored = _joint_policy(max_ep_len=5, rank=2)
+    load_model(args, restored, tmp_path)
+
+    assert restored.embed_timestep.num_embeddings == 6
+    assert torch.equal(restored.embed_active.weight, source.embed_active.weight)
+    assert torch.equal(restored.embed_action_query.weight, source.embed_action_query.weight)
+    assert torch.equal(restored.action_head.weight, source.action_head.weight)
+    actual_adapter = get_peft_model_state_dict(restored.plm)
+    for key, expected in expected_adapter.items():
+        assert torch.equal(actual_adapter[key], expected)

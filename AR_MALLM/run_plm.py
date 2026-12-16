@@ -25,12 +25,14 @@ from torch.optim import AdamW
 from torch.optim.lr_scheduler import LambdaLR
 
 from config import cfg, profile_arguments
+from make_exp_pool import JOINT_OUTPUT_NAME
 from rw_config import get_config, resolve_config_path
 from baseline_special.utils.constants import BITRATE_LEVELS
 from plm_special.trainer import Trainer
 from plm_special.evaluate import Runner
 from plm_special.test import test_on_env
-from plm_special.data.dataset import ExperienceDataset
+from plm_special.data.dataset import ExperienceDataset, JointExperienceDataset
+from plm_special.models.joint_rl_policy import JointOfflineRLPolicy
 from plm_special.models.rl_policy import OfflineRLPolicy
 from plm_special.models.state_encoder import UserObsEncoder
 from plm_special.models.low_rank import load_peft_adapter, peft_model
@@ -80,11 +82,12 @@ def _fit_timestep_embedding(model, state_dict, key):
 
 def _experiment_name(args):
     rank = f'lora{args.rank}' if args.rank > 0 else 'full'
+    joint_suffix = '_joint' if getattr(args, 'joint', False) else ''
     return (
         f'{rank}_w{args.w}_g{args.gamma:g}_sfd{args.state_feature_dim}'
         f'_lr{args.lr:g}_wd{args.weight_decay:g}_wu{args.warmup_steps}'
         f'_ep{args.num_epochs}_seed{args.seed}_ret{args.target_return_scale:g}'
-        f'_pen{args.penalty:g}_pre{int(args.use_pre_r)}'
+        f'_pen{args.penalty:g}_pre{int(args.use_pre_r)}{joint_suffix}'
     )
 
 
@@ -124,6 +127,14 @@ def _profile_run_id(args, environment):
 
 
 def _resolve_experiment(args):
+    if args.exp_pool_path is None:
+        if getattr(args, 'joint', False):
+            args.exp_pool_path = str(Path(cfg.exp_pools_dir) / JOINT_OUTPUT_NAME)
+        else:
+            args.exp_pool_path = cfg.default_exp_pool_path
+    if getattr(args, 'joint', False):
+        args.use_pre_r = 0
+
     if args.plm_type not in cfg.plm_types:
         raise ValueError(f'unsupported PLM type: {args.plm_type}')
     sizes = cfg.plm_embed_sizes[args.plm_type]
@@ -159,6 +170,10 @@ def _resolve_experiment(args):
         )
     if environment['env_config']['n_agent'] < scene['max_user_num']:
         raise ValueError('env_config.n_agent must cover AR_env_config.max_user_num')
+    if getattr(args, 'joint', False) and environment['env_config']['n_agent'] != scene['max_user_num']:
+        raise ValueError(
+            'joint policy requires env_config.n_agent to equal AR_env_config.max_user_num'
+        )
     max_steps = environment['RL_config']['max_seq_length']
     if type(max_steps) is not int or max_steps <= 0:
         raise ValueError('RL_config.max_seq_length must be a positive integer')
@@ -428,7 +443,52 @@ def run(args):
         pool_stat = os.fstat(file.fileno())
         exp_pool = pickle.load(file)
 
-    exp_dataset = ExperienceDataset(exp_pool, gamma=args.gamma, scale=args.scale, max_length=args.w, sample_step=args.sample_step)
+    if args.joint:
+        if not isinstance(exp_pool, dict) or exp_pool.get('format') != 'joint-abrl-v1':
+            raise ValueError(
+                f'{exp_pool_path} is not a joint-abrl-v1 dataset; rebuild it with '
+                '`python make_exp_pool.py --joint` or pass a joint dataset path'
+            )
+        exp_dataset = JointExperienceDataset(
+            exp_pool,
+            gamma=args.gamma,
+            scale=args.scale,
+            max_length=args.w,
+            sample_step=args.sample_step,
+        )
+        metadata = exp_dataset.metadata
+        expected_joint_shape = (
+            config['RL_config']['max_seq_length'],
+            config['AR_env_config']['max_user_num'],
+            config['agent_config']['n_obs'],
+        )
+        actual_joint_shape = (
+            metadata['num_steps'],
+            metadata['num_agents'],
+            metadata['state_dim'],
+        )
+        if actual_joint_shape != expected_joint_shape:
+            raise ValueError(
+                f'joint dataset dimensions {actual_joint_shape} do not match '
+                f'the runtime configuration {expected_joint_shape}'
+            )
+        if metadata['num_actions'] != config['agent_config']['n_action']:
+            raise ValueError(
+                f"joint dataset has {metadata['num_actions']} actions; "
+                f"runtime config expects {config['agent_config']['n_action']}"
+            )
+    else:
+        if isinstance(exp_pool, dict) and exp_pool.get('format') == 'joint-abrl-v1':
+            raise ValueError(
+                f'{exp_pool_path} contains joint data; run with --joint to use it'
+            )
+        exp_dataset = ExperienceDataset(
+            exp_pool,
+            gamma=args.gamma,
+            scale=args.scale,
+            max_length=args.w,
+            sample_step=args.sample_step,
+        )
     exp_dataset_info = SimpleNamespace(**exp_dataset.exp_dataset_info)
     if exp_dataset_info.min_action < 0 or exp_dataset_info.max_action >= BITRATE_LEVELS:
         raise ValueError(
@@ -441,12 +501,20 @@ def run(args):
             f'experience states have {exp_dataset_info.state_dim} features; '
             f'config expects {expected_state_dim}'
         )
-    num_agents = config['env_config']['n_agent']
-    if exp_dataset_info.min_agent_id < 0 or exp_dataset_info.max_agent_id >= num_agents:
-        raise ValueError(
-            f'experience agent ids must be in [0, {num_agents - 1}], got '
-            f'[{exp_dataset_info.min_agent_id}, {exp_dataset_info.max_agent_id}]'
-        )
+    if args.joint:
+        num_agents = config['AR_env_config']['max_user_num']
+        if exp_dataset_info.num_agents != num_agents:
+            raise ValueError(
+                f'joint experience data has {exp_dataset_info.num_agents} clients; '
+                f'config expects {num_agents}'
+            )
+    else:
+        num_agents = config['env_config']['n_agent']
+        if exp_dataset_info.min_agent_id < 0 or exp_dataset_info.max_agent_id >= num_agents:
+            raise ValueError(
+                f'experience agent ids must be in [0, {num_agents - 1}], got '
+                f'[{exp_dataset_info.min_agent_id}, {exp_dataset_info.max_agent_id}]'
+            )
     print('Experience dataset info:')
     pprint(exp_dataset_info)
 
@@ -518,11 +586,24 @@ def run(args):
         exp_dataset_info.max_timestep,
         config['RL_config']['max_seq_length'] - 1,
     )
-    rl_policy = OfflineRLPolicy(state_feature_dim=args.state_feature_dim, bitrate_levels=BITRATE_LEVELS, state_encoder=state_encoder, plm=plm, plm_embed_size=plm_embed_size, 
-                                           max_length=args.w, max_ep_len=max_ep_len, device=args.device, device_out=args.device_out, which_layer=args.which_layer,
-                                           use_pre_r=bool(args.use_pre_r), num_agents=config['env_config']['n_agent'])
+    policy_type = JointOfflineRLPolicy if args.joint else OfflineRLPolicy
+    rl_policy = policy_type(
+        state_feature_dim=args.state_feature_dim,
+        bitrate_levels=BITRATE_LEVELS,
+        state_encoder=state_encoder,
+        plm=plm,
+        plm_embed_size=plm_embed_size,
+        max_length=args.w,
+        max_ep_len=max_ep_len,
+        device=args.device,
+        device_out=args.device_out,
+        which_layer=args.which_layer,
+        use_pre_r=bool(args.use_pre_r),
+        num_agents=num_agents,
+    )
 
     snapshot['model'] = {
+        'policy_mode': 'joint' if args.joint else 'serial',
         'backbone_dtype': backbone_dtype,
         'hidden_size': plm_embed_size,
         'timestep_embeddings': rl_policy.embed_timestep.num_embeddings,
@@ -578,7 +659,15 @@ def parse_args(argv=None):
     parser.add_argument('--run-id', help='isolate training and evaluation outputs under this name')
 
     # 1. 训练数据集设置 - 使用 cfg.default_exp_pool_path
-    parser.add_argument('--exp-pool-path', help='经验池路径', default=cfg.default_exp_pool_path)
+    parser.add_argument(
+        '--exp-pool-path',
+        help='experience pool path (defaults to the serial or joint dataset for the selected mode)',
+    )
+    parser.add_argument(
+        '--joint',
+        action='store_true',
+        help='train and evaluate one parallel action policy for all clients at each timestep',
+    )
     parser.add_argument('--sample-step', type=int, help='采样步长', default=cfg.sample_step)
 
     # 2. PLM 设置
@@ -651,6 +740,8 @@ def parse_args(argv=None):
     args = parser.parse_args([*profile_overrides, *argv])
     if profile_path is not None:
         args.config = str(profile_path)
+    if args.joint:
+        args.use_pre_r = 0
 
     if args.rank == 0 or args.rank < -1:
         parser.error('--rank must be -1 for full fine-tuning or a positive LoRA rank')

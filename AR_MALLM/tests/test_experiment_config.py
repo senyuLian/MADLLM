@@ -94,6 +94,15 @@ def test_cli_only_still_finds_legacy_checkpoints(output_dirs):
     assert _select_test_checkpoint(args, paths) == legacy / '10'
 
 
+def test_joint_mode_defaults_to_joint_data_and_isolates_outputs(output_dirs):
+    args = parse_args(['--joint', '--print-config'])
+    paths = _resolve_experiment(args)
+
+    assert args.use_pre_r == 0
+    assert Path(args.exp_pool_path).name == 'training_data_2000episodes_high_qos_p0_joint.pkl'
+    assert paths.models_dir.name.endswith('_joint')
+
+
 @pytest.mark.parametrize(
     ('plm_type', 'plm_size', 'model_dir'),
     [
