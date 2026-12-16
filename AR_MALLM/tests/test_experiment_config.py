@@ -94,6 +94,17 @@ def test_cli_only_still_finds_legacy_checkpoints(output_dirs):
     assert _select_test_checkpoint(args, paths) == legacy / '10'
 
 
+def test_legacy_results_use_the_shared_results_directory():
+    config = get_config(cfg._module_dir / 'config.json')
+    expected = (
+        cfg._module_dir / 'artifacts' / 'results' / 'legacy'
+        / config['Ex_config']['version_id']
+    )
+
+    assert Path(config['Ex_config']['res_path']) == expected
+    assert config['Ex_config']['res_path'].endswith(os.sep)
+
+
 def test_epoch_intervals_include_completed_intervals_and_final_epoch():
     assert [
         epoch + 1 for epoch in range(20) if _epoch_due(epoch, 5, 20)
@@ -208,6 +219,9 @@ def test_profile_trains_and_evaluates_with_matching_snapshots(tmp_path, output_d
     assert evaluation['parameters']['run_id'] == train['parameters']['run_id']
     assert evaluation['evaluated_checkpoint'] == train['paths']['best_model_dir']
     assert (Path(evaluation['evaluated_checkpoint']) / 'adapter_model.safetensors').is_file()
+    metrics = json.loads((result / 'evaluation_metrics.json').read_text(encoding='utf-8'))
+    assert set(metrics) == {'total_qos', 'user_qos_std', 'stage_qos_std_sum'}
+    assert all(np.isfinite(value) for value in metrics.values())
 
     with pytest.raises(FileExistsError, match='already exists'):
         run(parse_args([*command, '--adapt']))

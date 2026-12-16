@@ -27,6 +27,6 @@ for i in range(runner.env.max_user_num):
     save_variable(runner.env.Users[i].frame_rate_memory, config['Ex_config']['res_path'] + 'frame_' + str(i))
     save_variable(runner.env.Users[i].dense_rate_memory, config['Ex_config']['res_path'] + 'dense_' + str(i))
 
-save_variable(ct_lst, 'ct_lst_test')
+save_variable(ct_lst, config['Ex_config']['res_path'] + 'ct_lst_test')
 print('the test total qos = ' + str(qos))
 print('the std of users qos = ' + str(std))

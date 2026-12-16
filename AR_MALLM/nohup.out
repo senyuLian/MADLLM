@@ -1,0 +1,100 @@
+Arguments:
+{'ablate_pre_r': False,
+ 'adapt': True,
+ 'batch_size': 1,
+ 'config': None,
+ 'device': 'cuda:1',
+ 'device_mid': None,
+ 'device_out': 'cuda:1',
+ 'env_config': '/home/lxy/workspace/ARLLM/AR_MALLM/config.json',
+ 'eval_per_epoch': 1,
+ 'exp_pool_path': '/home/lxy/workspace/ARLLM/AR_MALLM/artifacts/exp_pools/training_data_2000episodes_high_qos_p0.pkl',
+ 'gamma': 1.0,
+ 'grad_accum_steps': 32,
+ 'grad_norm_clip': 0.25,
+ 'lr': 0.0001,
+ 'model_dir': None,
+ 'num_epochs': 10,
+ 'penalty': 0.0,
+ 'plm_size': 'base',
+ 'plm_type': 'mistral',
+ 'pre_r_constant': 0.0,
+ 'rank': 8,
+ 'result_dir': None,
+ 'run_id': 'mistral-p0-high-qos-10ep-cuda0-20261214',
+ 'sample_step': None,
+ 'save_checkpoint_per_epoch': 1,
+ 'scale': 1000,
+ 'seed': 100003,
+ 'state_feature_dim': 256,
+ 'target_return_scale': 1.0,
+ 'test': False,
+ 'use_pre_r': 1,
+ 'w': 20,
+ 'warmup_steps': 2000,
+ 'weight_decay': 0.0001,
+ 'which_layer': -1}
+Experience dataset info:
+namespace(max_action=15, max_agent_id=4, max_return=0.03551196985678421, max_reward=63.36000000000005, max_timestep=89, min_action=1, min_agent_id=0, min_return=3.824253557844023e-05, min_reward=0.38928, min_timestep=0, num_episodes=2000, state_dim=24)
+Traceback (most recent call last):
+  File "run_plm.py", line 706, in <module>
+    run(parse_args())
+  File "run_plm.py", line 481, in run
+    plm, _, model_config, _ = load_plm(
+  File "/home/lxy/workspace/ARLLM/AR_MALLM/plm_special/utils/plm_utils.py", line 185, in load_plm
+    model = model_class.model.from_pretrained(model_path, config=model_config, **kwargs)
+  File "/home/lxy/.local/lib/python3.8/site-packages/transformers/modeling_utils.py", line 3085, in from_pretrained
+    model = cls(config, *model_args, **model_kwargs)
+  File "/home/lxy/.local/lib/python3.8/site-packages/transformers/models/mistral/modeling_mistral.py", line 776, in __init__
+    self.layers = nn.ModuleList([MistralDecoderLayer(config) for _ in range(config.num_hidden_layers)])
+  File "/home/lxy/.local/lib/python3.8/site-packages/transformers/models/mistral/modeling_mistral.py", line 776, in <listcomp>
+    self.layers = nn.ModuleList([MistralDecoderLayer(config) for _ in range(config.num_hidden_layers)])
+  File "/home/lxy/.local/lib/python3.8/site-packages/transformers/models/mistral/modeling_mistral.py", line 588, in __init__
+    self.mlp = MistralMLP(config)
+  File "/home/lxy/.local/lib/python3.8/site-packages/transformers/models/mistral/modeling_mistral.py", line 193, in __init__
+    self.up_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=False)
+  File "/home/lxy/anaconda3/envs/abr_netllm/lib/python3.8/site-packages/torch/nn/modules/linear.py", line 101, in __init__
+    self.reset_parameters()
+  File "/home/lxy/anaconda3/envs/abr_netllm/lib/python3.8/site-packages/torch/nn/modules/linear.py", line 107, in reset_parameters
+    init.kaiming_uniform_(self.weight, a=math.sqrt(5))
+  File "/home/lxy/anaconda3/envs/abr_netllm/lib/python3.8/site-packages/torch/nn/init.py", line 419, in kaiming_uniform_
+    return tensor.uniform_(-bound, bound)
+KeyboardInterrupt
+usage: run_plm.py [-h] [--config CONFIG] [--env-config ENV_CONFIG]
+                  [--print-config] [--run-id RUN_ID]
+                  [--exp-pool-path EXP_POOL_PATH] [--sample-step SAMPLE_STEP]
+                  [--plm-type PLM_TYPE] [--plm-size PLM_SIZE] [--rank RANK]
+                  [--state-feature-dim STATE_FEATURE_DIM] [--w W]
+                  [--gamma GAMMA] [--target-return-scale TARGET_RETURN_SCALE]
+                  [--penalty PENALTY] [--lr LR] [--weight-decay WEIGHT_DECAY]
+                  [--warmup-steps WARMUP_STEPS] [--num-epochs NUM_EPOCHS]
+                  [--eval-per-epoch EVAL_PER_EPOCH] [--batch-size BATCH_SIZE]
+                  [--grad-accum-steps GRAD_ACCUM_STEPS]
+                  [--grad-norm-clip GRAD_NORM_CLIP] [--seed SEED]
+                  [--scale SCALE] [--use-pre-r {0,1}]
+                  [--save-checkpoint-per-epoch SAVE_CHECKPOINT_PER_EPOCH]
+                  [--which-layer WHICH_LAYER] [--adapt] [--test]
+                  [--model-dir MODEL_DIR] [--result-dir RESULT_DIR]
+                  [--ablate-pre-r] [--no-ablate-pre-r]
+                  [--pre-r-constant PRE_R_CONSTANT] [--device DEVICE]
+                  [--device-out DEVICE_OUT] [--device-mid DEVICE_MID]
+run_plm.py: error: unrecognized arguments: artifacts/logs/mistral-p0-high-qos-10ep-cuda1-20261215.log
+usage: run_plm.py [-h] [--config CONFIG] [--env-config ENV_CONFIG]
+                  [--print-config] [--run-id RUN_ID]
+                  [--exp-pool-path EXP_POOL_PATH] [--sample-step SAMPLE_STEP]
+                  [--plm-type PLM_TYPE] [--plm-size PLM_SIZE] [--rank RANK]
+                  [--state-feature-dim STATE_FEATURE_DIM] [--w W]
+                  [--gamma GAMMA] [--target-return-scale TARGET_RETURN_SCALE]
+                  [--penalty PENALTY] [--lr LR] [--weight-decay WEIGHT_DECAY]
+                  [--warmup-steps WARMUP_STEPS] [--num-epochs NUM_EPOCHS]
+                  [--eval-per-epoch EVAL_PER_EPOCH] [--batch-size BATCH_SIZE]
+                  [--grad-accum-steps GRAD_ACCUM_STEPS]
+                  [--grad-norm-clip GRAD_NORM_CLIP] [--seed SEED]
+                  [--scale SCALE] [--use-pre-r {0,1}]
+                  [--save-checkpoint-per-epoch SAVE_CHECKPOINT_PER_EPOCH]
+                  [--which-layer WHICH_LAYER] [--adapt] [--test]
+                  [--model-dir MODEL_DIR] [--result-dir RESULT_DIR]
+                  [--ablate-pre-r] [--no-ablate-pre-r]
+                  [--pre-r-constant PRE_R_CONSTANT] [--device DEVICE]
+                  [--device-out DEVICE_OUT] [--device-mid DEVICE_MID]
+run_plm.py: error: unrecognized arguments: artifacts/logs/mistral-p0-high-qos-10ep-cuda1-py310-20261215.log

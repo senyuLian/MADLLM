@@ -391,6 +391,11 @@ def test(args, model, exp_dataset_info, model_dir, eval_process_reward_fn):
         save_variable(runner.env.Users[i].dense_rate_memory, result_dir / f'dense_{i}')
 
     save_variable(ct_lst, result_dir / 'ct_lst_test')
+    _write_snapshot(result_dir / 'evaluation_metrics.json', {
+        'total_qos': float(qos),
+        'user_qos_std': float(std),
+        'stage_qos_std_sum': float(all_std),
+    })
     print('the test total qos = ' + str(qos))
     print('the std of users qos = ' + str(std))
     print('the all_std of users qos = ' + str(all_std))

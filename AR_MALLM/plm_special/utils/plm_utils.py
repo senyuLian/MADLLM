@@ -20,11 +20,12 @@ from transformers import BertConfig, BertTokenizer, BertLMHeadModel,\
                          ElectraConfig, ElectraForMaskedLM, ElectraTokenizer, \
                          GPTJConfig, GPTJForCausalLM, \
                          LlamaConfig, LlamaTokenizer, LlamaTokenizerFast, \
-                         MistralConfig
+                         MistralConfig, Qwen3Config, Qwen2Tokenizer
 
 from plm_special.models.gpt2 import GPT2Model
 from plm_special.models.llama import LlamaModel
 from plm_special.models.mistral import MistralModel
+from plm_special.models.qwen3 import Qwen3Model
 from plm_special.models.opt import OPTModel
 from plm_special.models.t5 import T5Model
 
@@ -103,6 +104,12 @@ _MODEL_CLASSES = {
         "config": MistralConfig,
         "tokenizer": LlamaTokenizerFast,
         "model": MistralModel,
+        "wrapper": None
+    }),
+    "qwen3": ModelClass(**{
+        "config": Qwen3Config,
+        "tokenizer": Qwen2Tokenizer,
+        "model": Qwen3Model,
         "wrapper": None
     }),
 }

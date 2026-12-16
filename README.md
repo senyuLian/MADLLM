@@ -146,6 +146,7 @@ pre_r(i) = mean(qos[0:i+1]) - penalty × std(qos[0:i+1])
 | `gpt2` | `small`, `base`, `large`, `xl` | 支持 |
 | `llama` | `base` | 支持 |
 | `mistral` | `base` | 支持 |
+| `qwen3` | `4b-base`, `8b` | 支持 |
 | `opt` | `xxs`, `xs`, `small`, `base`, `large` | 支持 |
 | `t5-lm` | `small`, `base`, `large`, `xl` | 支持 |
 
@@ -195,6 +196,9 @@ downloaded_plms/
 │   └── base/
 ├── mistral/
 │   └── base/
+├── qwen3/
+│   ├── 4b-base/
+│   └── 8b/
 ├── opt/
 │   └── xxs/
 └── t5-lm/
@@ -249,6 +253,12 @@ Llama 示例：
 python run_plm.py --adapt --exp-pool-path artifacts/exp_pools/exp_pool.pkl --plm-type llama --plm-size base --rank 128 --device cuda:0 --num-epochs 10 --grad-accum-steps 32
 ```
 
+Qwen3 示例（单卡 LoRA）：
+
+```bash
+python run_plm.py --adapt --exp-pool-path artifacts/exp_pools/training_data_2000episodes_high_qos_p0.pkl --plm-type qwen3 --plm-size 4b-base --rank 8 --device cuda:0 --num-epochs 10 --grad-accum-steps 32 --penalty 0.0
+```
+
 训练日志和检查点会写入 `AR_MALLM/data/ft_plms/<模型>/<数据集>_ss-<采样步长>/<实验参数>/`；
 未指定采样步长时目录名使用 `ss-all`，实际采样步长等于上下文窗口 `w`。实验目录名包含 LoRA/full、窗口、gamma、状态维度、学习率、warmup、轮数、seed、return scale、penalty 和 `pre_r` 设置。
 独立测试结果默认保存到 `AR_MALLM/artifacts/results/<数据集>_ss-<采样步长>/<实验参数>/`；
@@ -279,7 +289,7 @@ python AR_MALLM/run_plm.py --config AR_MALLM/experiments/llama_lora.json --adapt
 python run_plm.py --test --exp-pool-path artifacts/exp_pools/exp_pool.pkl --plm-type gpt2 --plm-size small --rank 8 --model-dir "data/ft_plms/.../early_stop_-1_checkpoint/9" --device cuda:0
 ```
 
-也可在一次调用中使用 `--adapt --test`。未传 `--model-dir` 时，程序会在当前参数对应的实验目录中依次查找 best model 和最新的数字编号检查点。测试结果写入 `AR_MALLM/artifacts/results/`。
+也可在一次调用中使用 `--adapt --test`。未传 `--model-dir` 时，程序会在当前参数对应的实验目录中依次查找 best model 和最新的数字编号检查点。测试结果、`evaluation_metrics.json` 汇总指标及传统仿真结果统一写入 `AR_MALLM/artifacts/results/`；传统仿真结果按版本保存在 `legacy/<version_id>/`。
 
 `pre_r` 消融有两种方式：
 

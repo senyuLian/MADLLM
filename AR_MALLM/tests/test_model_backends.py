@@ -1,10 +1,11 @@
 import pytest
 import torch
-from transformers import GPT2Config, LlamaConfig, MistralConfig, OPTConfig, T5Config
+from transformers import GPT2Config, LlamaConfig, MistralConfig, OPTConfig, Qwen3Config, T5Config
 
 from plm_special.models.gpt2 import GPT2Model
 from plm_special.models.llama import LlamaModel
 from plm_special.models.mistral import MistralModel
+from plm_special.models.qwen3 import Qwen3Model
 from plm_special.models.low_rank import peft_model
 from plm_special.models.opt import OPTModel
 from plm_special.models.t5 import T5Model
@@ -40,6 +41,20 @@ BACKENDS = [
             num_hidden_layers=2,
             num_attention_heads=2,
             num_key_value_heads=2,
+            max_position_embeddings=32,
+        ),
+    ),
+    (
+        'qwen3',
+        Qwen3Model,
+        Qwen3Config(
+            vocab_size=32,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            head_dim=8,
             max_position_embeddings=32,
         ),
     ),
@@ -80,8 +95,8 @@ def test_supported_backend_forward(_name, model_class, config):
 
 @pytest.mark.parametrize(
     'model_class,config',
-    [(item[1], item[2]) for item in BACKENDS[:4]],
-    ids=[item[0] for item in BACKENDS[:4]],
+    [(item[1], item[2]) for item in BACKENDS[1:5]],
+    ids=[item[0] for item in BACKENDS[1:5]],
 )
 def test_decoder_backends_support_early_exit(model_class, config):
     model = model_class(config)
@@ -114,9 +129,14 @@ def test_supported_backend_lora_backward(name, model_class, config):
     )
 
 
-def test_llama_lora_preserves_bfloat16_base_dtype():
-    model = LlamaModel(BACKENDS[1][2]).to(dtype=torch.bfloat16)
-    model = peft_model(model, 'llama', rank=2)
+@pytest.mark.parametrize(
+    'name,model_class,config',
+    [BACKENDS[1], BACKENDS[3]],
+    ids=['llama', 'qwen3'],
+)
+def test_decoder_lora_preserves_bfloat16_base_dtype(name, model_class, config):
+    model = model_class(config).to(dtype=torch.bfloat16)
+    model = peft_model(model, name, rank=2)
     embeddings = torch.zeros(1, 4, 16, dtype=torch.bfloat16, requires_grad=True)
 
     output = model(

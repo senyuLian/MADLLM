@@ -1,9 +1,14 @@
 # write / read config file with json module
 import json
+import os
 from pathlib import Path
 
 
 CONFIG_DIR = Path(__file__).resolve().parent
+
+
+def _legacy_results_path(version_id):
+    return str(CONFIG_DIR / 'artifacts' / 'results' / 'legacy' / str(version_id)) + os.sep
 
 
 def init_config_file(filename=None):
@@ -116,7 +121,7 @@ def init_config_file(filename=None):
 
     config['Ex_config'].update({'model_path': './models/' + str(config['Ex_config']['version_id']) + '/'})
     config['Ex_config']['model_name'] = 'agent-' + str(config['Ex_config']['test_model_id']) + '.pkl'
-    config['Ex_config']['res_path'] = './res/' + str(config['Ex_config']['version_id']) + '/'
+    config['Ex_config']['res_path'] = _legacy_results_path(config['Ex_config']['version_id'])
     config['Ex_config']['fig_path'] = './figs/' + str(config['Ex_config']['version_id']) + '/'
 
     config_path = Path(filename) if filename is not None else CONFIG_DIR / 'config.json'
@@ -135,7 +140,9 @@ def resolve_config_path(filename):
 
 def get_config(filename):
     with resolve_config_path(filename).open(encoding='utf-8') as file:
-        return json.load(file)
+        config = json.load(file)
+    config['Ex_config']['res_path'] = _legacy_results_path(config['Ex_config']['version_id'])
+    return config
 
 
 if __name__ == '__main__':
