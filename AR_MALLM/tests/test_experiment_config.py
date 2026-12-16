@@ -111,7 +111,7 @@ def test_pretrained_path_uses_canonical_model_directory(
     model_root = tmp_path / 'downloaded_plms'
     monkeypatch.setattr(cfg, 'plm_dir', str(model_root))
 
-    args = parse_args(['--plm-type', plm_type, '--plm-size', plm_size])
+    args = parse_args(['--test', '--plm-type', plm_type, '--plm-size', plm_size])
     paths = _resolve_experiment(args)
 
     assert paths.pretrained == model_root / plm_type / model_dir
