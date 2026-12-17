@@ -111,7 +111,7 @@ def test_joint_mode_defaults_to_joint_data_and_isolates_outputs(output_dirs):
         ('qwen3', '1.7b-base', 'qwen3-1.7b-base'),
         ('qwen3', '4b-base', 'qwen3-4b-base'),
         ('qwen3', '8b-base', 'qwen3-8b-base'),
-        ('qwen3', '8b', 'qwen3-8b-instruct'),
+        ('qwen3', '8b', 'qwen3-8b'),
     ],
 )
 def test_pretrained_path_uses_canonical_model_directory(

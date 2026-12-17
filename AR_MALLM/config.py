@@ -52,7 +52,7 @@ class Config:
             '1.7b-base': 'qwen3-1.7b-base',
             '4b-base': 'qwen3-4b-base',
             '8b-base': 'qwen3-8b-base',
-            '8b': 'qwen3-8b-instruct',
+            '8b': 'qwen3-8b',
         },
     }
     plm_ft_dir = str(_module_dir / 'data' / 'ft_plms')

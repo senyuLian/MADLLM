@@ -146,7 +146,7 @@ pre_r(i) = mean(qos[0:i+1]) - penalty × std(qos[0:i+1])
 | `gpt2` | `small`, `base`, `large`, `xl` | 支持 |
 | `llama` | `3-8b-instruct` | 支持 |
 | `mistral` | `7b-v0.3` | 支持 |
-| `qwen3` | `1.7b-base`, `4b-base`, `8b-base`, `8b` (Instruct) | 支持 |
+| `qwen3` | `1.7b-base`, `4b-base`, `8b-base`, `8b` (post-trained) | 支持 |
 | `opt` | `xxs`, `xs`, `small`, `base`, `large` | 支持 |
 | `t5-lm` | `small`, `base`, `large`, `xl` | 支持 |
 
@@ -200,7 +200,7 @@ downloaded_plms/
 │   ├── qwen3-1.7b-base/
 │   ├── qwen3-4b-base/
 │   ├── qwen3-8b-base/
-│   └── qwen3-8b-instruct/
+│   └── qwen3-8b/
 ├── opt/
 │   └── xxs/
 └── t5-lm/
