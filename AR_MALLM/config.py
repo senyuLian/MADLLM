@@ -49,6 +49,7 @@ class Config:
             '7b-v0.3': 'mistral-7b-v0.3',
         },
         'qwen3': {
+            '0.6b-base': 'qwen3-0.6b-base',
             '1.7b-base': 'qwen3-1.7b-base',
             '4b-base': 'qwen3-4b-base',
             '8b-base': 'qwen3-8b-base',
@@ -76,6 +77,7 @@ class Config:
             '7b-v0.3': 4096,
         },
         'qwen3': {
+            '0.6b-base': 1024,
             '1.7b-base': 2048,
             '4b-base': 2560,
             '8b': 4096,
@@ -109,6 +111,7 @@ class Config:
             '7b-v0.3': 32,
         },
         'qwen3': {
+            '0.6b-base': 28,
             '1.7b-base': 28,
             '4b-base': 36,
             '8b': 36,
