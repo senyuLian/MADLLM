@@ -50,27 +50,41 @@ class ExperienceDataset(Dataset):
         self.rewards = []
         self.exp_dataset_info = {}
 
-        first_state = np.asarray(self.states[0])
-        if first_state.ndim != 1:
-            raise ValueError(f'each state must be one-dimensional, got {first_state.shape}')
-        state_dim = first_state.shape[0]
-        if any(np.asarray(state).shape != (state_dim,) for state in self.states):
+        try:
+            states = np.asarray(self.states, dtype=np.float64)
+        except ValueError as exc:
+            raise ValueError('all states in the experience pool must have the same shape') from exc
+        if states.ndim != 2:
+            first_state = np.asarray(self.states[0])
+            if first_state.ndim != 1:
+                raise ValueError(f'each state must be one-dimensional, got {first_state.shape}')
             raise ValueError('all states in the experience pool must have the same shape')
-        if not all(np.isfinite(np.asarray(state, dtype=np.float64)).all() for state in self.states):
+        state_dim = states.shape[1]
+        if not np.isfinite(states).all():
             raise ValueError('states must contain only finite values')
 
         actions = np.asarray(self.actions, dtype=np.float64)
         agent_ids = np.asarray(self.agent_ids, dtype=np.float64)
+        pre_rs = np.asarray(self.pre_rs, dtype=np.float64)
         if not np.isfinite(actions).all() or not np.equal(actions, np.floor(actions)).all():
             raise ValueError('actions must be finite integer class ids')
         if not np.isfinite(agent_ids).all() or not np.equal(agent_ids, np.floor(agent_ids)).all():
             raise ValueError('agent ids must be finite integers')
-        if not np.isfinite(np.asarray(self.pre_rs, dtype=np.float64)).all():
+        if not np.isfinite(pre_rs).all():
             raise ValueError('pre_r values must contain only finite values')
+
+        # Pre-convert once so __getitem__ only slices arrays instead of
+        # converting Python lists on every window access.
+        self._states_array = states.astype(np.float32, copy=False)
+        self._actions_array = actions.astype(np.float32, copy=False)
+        self._agent_ids_array = agent_ids.astype(np.float32, copy=False)
+        self._pre_rs_array = pre_rs.astype(np.float32, copy=False)
 
         self.episode_ranges = self._find_episode_ranges()
         self._normalize_rewards()
         self._compute_returns()
+        self._returns_array = np.asarray(self.returns, dtype=np.float32)
+        self._timesteps_array = np.asarray(self.timesteps, dtype=np.int64)
         self.exp_dataset_info.update({
             'max_agent_id': max(self.agent_ids),
             'min_agent_id': min(self.agent_ids),
@@ -112,13 +126,15 @@ class ExperienceDataset(Dataset):
 
     def __getitem__(self, index):
         start, end = self.dataset_windows[index]
+        # Return copies so callers mutating a sample in place cannot alter
+        # samples returned by later accesses, matching the previous behavior.
         return (
-            np.asarray(self.agent_ids[start:end], dtype=np.float32),
-            np.asarray(self.pre_rs[start:end], dtype=np.float32),
-            np.asarray(self.states[start:end], dtype=np.float32),
-            np.asarray(self.actions[start:end], dtype=np.float32),
-            np.asarray(self.returns[start:end], dtype=np.float32),
-            np.asarray(self.timesteps[start:end], dtype=np.int64),
+            self._agent_ids_array[start:end].copy(),
+            self._pre_rs_array[start:end].copy(),
+            self._states_array[start:end].copy(),
+            self._actions_array[start:end].copy(),
+            self._returns_array[start:end].copy(),
+            self._timesteps_array[start:end].copy(),
         )
 
     def sample_batch(self, batch_size=1, batch_indices=None):
@@ -202,40 +218,47 @@ class ExperienceDataset(Dataset):
 
         for episode_start, episode_end in self.episode_ranges:
             if has_explicit_timesteps:
-                episode_timesteps = [
-                    int(value) for value in explicit_timesteps[episode_start:episode_end]
-                ]
-                if any(
-                    current < previous
-                    for previous, current in zip(episode_timesteps, episode_timesteps[1:])
-                ):
+                episode_timesteps = np.asarray(
+                    explicit_timesteps[episode_start:episode_end], dtype=np.int64
+                )
+                timestep_changes = np.nonzero(np.diff(episode_timesteps))[0] + 1
+                if episode_timesteps.size > 0 and np.any(np.diff(episode_timesteps) < 0):
                     raise ValueError('timesteps must be non-decreasing inside each episode')
-                step_ranges = []
-                step_start = episode_start
-                for index in range(episode_start + 1, episode_end):
-                    if explicit_timesteps[index] != explicit_timesteps[index - 1]:
-                        step_ranges.append((step_start, index))
-                        step_start = index
-                step_ranges.append((step_start, episode_end))
+                step_starts = np.concatenate(
+                    (np.array([0], dtype=np.int64), timestep_changes)
+                )
+                step_ends = np.concatenate(
+                    (step_starts[1:], np.array([episode_timesteps.size], dtype=np.int64))
+                )
 
                 # The collector writes one copy of the team reward for each
                 # active agent. Compute reward-to-go once per environment step
                 # and broadcast it back to those agent decisions.
-                step_rewards = []
-                for step_start, step_end in step_ranges:
-                    values = self.rewards[step_start:step_end]
-                    if not np.allclose(values, values[0]):
-                        timestep = explicit_timesteps[step_start]
-                        raise ValueError(
-                            f'inconsistent team rewards in timestep {timestep}: {values}'
-                        )
-                    step_rewards.append(values[0])
+                episode_rewards = np.asarray(
+                    self.rewards[episode_start:episode_end], dtype=np.float64
+                )
+                step_rewards = episode_rewards[step_starts]
+                counts = step_ends - step_starts
+                if not np.allclose(episode_rewards, np.repeat(step_rewards, counts)):
+                    for step_start, step_end in zip(step_starts, step_ends):
+                        values = self.rewards[
+                            episode_start + step_start:episode_start + step_end
+                        ]
+                        if not np.allclose(values, values[0]):
+                            timestep = int(episode_timesteps[step_start])
+                            raise ValueError(
+                                f'inconsistent team rewards in timestep {timestep}: {values}'
+                            )
 
-                step_returns = discount_returns(step_rewards, self.gamma, self.scale)
-                for (step_start, step_end), step_return in zip(step_ranges, step_returns):
-                    self.returns[step_start:step_end] = [step_return] * (step_end - step_start)
-                    timestep = int(explicit_timesteps[step_start])
-                    self.timesteps[step_start:step_end] = [timestep] * (step_end - step_start)
+                step_returns = discount_returns(
+                    step_rewards.tolist(), self.gamma, self.scale
+                )
+                self.returns[episode_start:episode_end] = np.repeat(
+                    step_returns, counts
+                ).tolist()
+                self.timesteps[episode_start:episode_end] = np.repeat(
+                    episode_timesteps[step_starts], counts
+                ).tolist()
             else:
                 episode_returns = discount_returns(
                     self.rewards[episode_start:episode_end],

@@ -94,6 +94,32 @@ def test_cli_only_still_finds_legacy_checkpoints(output_dirs):
     assert _select_test_checkpoint(args, paths) == legacy / '10'
 
 
+def test_joint_mode_allows_batched_training_windows():
+    args = parse_args(['--joint', '--adapt', '--batch-size', '2'])
+    assert args.batch_size == 2
+    with pytest.raises(SystemExit) as error:
+        parse_args(['--adapt', '--batch-size', '2'])
+    assert error.value.code == 2
+
+
+def test_joint_cli_paths_isolate_batch_sizes(output_dirs):
+    args_single = parse_args(['--joint', '--adapt', '--batch-size', '1'])
+    args_batched = parse_args(['--joint', '--adapt', '--batch-size', '2'])
+    args_batched_test = parse_args(['--joint', '--test', '--batch-size', '2'])
+    paths_single = _resolve_experiment(args_single)
+    paths_batched = _resolve_experiment(args_batched)
+    paths_batched_test = _resolve_experiment(args_batched_test)
+
+    assert paths_single.models_dir != paths_batched.models_dir
+    assert paths_single.results_dir != paths_batched.results_dir
+    assert paths_single.models_dir.name.endswith('_joint')
+    assert paths_batched.models_dir.name.endswith('_bs2_joint')
+    assert paths_batched_test.models_dir == paths_batched.models_dir
+    assert paths_batched_test.checkpoints == paths_batched.checkpoints
+    assert len(paths_single.checkpoints) == 2  # legacy fallback for batch size 1
+    assert len(paths_batched.checkpoints) == 1
+
+
 def test_joint_mode_defaults_to_joint_data_and_isolates_outputs(output_dirs):
     args = parse_args(['--joint', '--print-config'])
     paths = _resolve_experiment(args)

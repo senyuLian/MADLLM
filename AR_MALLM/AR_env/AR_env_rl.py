@@ -34,6 +34,7 @@ class Env(object):
         self._resolved_queries_by_step = defaultdict(int)
         self._registered_reward_steps = set()
         self._registered_query_ids = set()
+        self._cleaned_bin_count = 0  # 已清理过超时请求的直方图桶数量（避免每步重复扫描旧桶）
         self.queries_num = 0  # 系统在时间段内处理的请求数量
         self.Batches = []  # 记录系统的batch选择
 
@@ -89,17 +90,7 @@ class Env(object):
                     break
 
         # 将已超时的请求从直方图中取出
-        if len(self.BaseStation.Histogram.query_bins) > 0:
-            bin_ID_now = int(self.sys_time / self.BaseStation.Histogram.deltaT)
-            cleanup_limit = max(0, min(bin_ID_now - 5, len(self.BaseStation.Histogram.query_bins)))
-            for i in range(cleanup_limit):
-                while len(self.BaseStation.Histogram.query_bins[i]) > 0:
-                    query_temp = self.BaseStation.Histogram.query_bins[i].pop(0)
-                    query_temp.end_flag = True
-                    query_temp.end_time = query_temp.geneTime + query_temp.hardddl
-                    query_temp.QoS = 0
-                    query_temp.User_QoS = 0
-                    self._record_query_qos(query_temp)
+        self._cleanup_expired_queries()
 
         # 更新用户的状态
         for i in range(len(self.Users)):
@@ -118,6 +109,32 @@ class Env(object):
                     self.stopflag = False
 
         self.realstopflag = False
+
+    def _cleanup_expired_queries(self):
+        """Mark requests in expired histogram bins as timed out.
+
+        Only bins that have newly fallen below the cleanup threshold are
+        visited, so the per-step cost is O(new bins) instead of scanning all
+        historical bins every millisecond. Newly arriving requests always map
+        to bins at or after the current time bin and therefore never land in an
+        already-cleaned bin.
+        """
+        histogram = self.BaseStation.Histogram
+        if len(histogram.query_bins) == 0:
+            return
+        bin_ID_now = int(self.sys_time / histogram.deltaT)
+        cleanup_limit = max(0, min(bin_ID_now - 5, len(histogram.query_bins)))
+        if cleanup_limit <= self._cleaned_bin_count:
+            return
+        for i in range(self._cleaned_bin_count, cleanup_limit):
+            while len(histogram.query_bins[i]) > 0:
+                query_temp = histogram.query_bins[i].pop(0)
+                query_temp.end_flag = True
+                query_temp.end_time = query_temp.geneTime + query_temp.hardddl
+                query_temp.QoS = 0
+                query_temp.User_QoS = 0
+                self._record_query_qos(query_temp)
+        self._cleaned_bin_count = cleanup_limit
 
     def register_reward_step(self, t_ep):
         if not 0 <= t_ep < self.max_t_ep:
@@ -359,7 +376,8 @@ class Env(object):
             user_qos[i] /= self.user_active_time * 60 * ObT
         user_esti_band = []  # estimated user bandwidth
         for user in self.Users:
-            user_esti_band.append((user.estimate_band() - self.min_band) / (self.max_band - self.min_band)) if user.estimate_band() > 0 else user_esti_band.append(0)  # normalize
+            estimate_band = user.estimate_band()
+            user_esti_band.append((estimate_band - self.min_band) / (self.max_band - self.min_band) if estimate_band > 0 else 0)  # normalize
         user_esti_band = np.array(user_esti_band)
 
         users_obs = self.get_obs().numpy().flatten()
@@ -372,18 +390,19 @@ class Env(object):
     def get_obs(self):
         user_obs = np.zeros([self.max_user_num, self.n_obs])
         for i in range(self.max_user_num):
-            user_obs[i][0] = self.Users[i].get_obs(self.sys_time, delta_t=1000)[0] / 2000
-            user_obs[i][1] = (self.Users[i].get_obs(self.sys_time, delta_t=1000)[1] - 2.4) / (240 - 2.4) if (self.Users[i].get_obs(self.sys_time, delta_t=1000))[1] != 0 else 0
-            user_obs[i][2] = self.Users[i].get_obs(self.sys_time, delta_t=1000)[2] / 2000
-            user_obs[i][3] = (self.Users[i].get_obs(self.sys_time, delta_t=1000)[3] - 2.4) / (240 - 2.4) if (self.Users[i].get_obs(self.sys_time, delta_t=1000))[3] != 0 else 0
-            user_obs[i][4] = self.Users[i].get_obs(self.sys_time, delta_t=1000)[4] / 60
-            user_obs[i][5] = self.Users[i].get_obs(self.sys_time, delta_t=1000)[5] / 60
-            action = self.Users[i].get_obs(self.sys_time, delta_t=1000)[6]
-            action = th.from_numpy(np.array(action))
+            # 每个用户只调用一次 get_obs（原实现会重复调用 10 次以上，每次都重新遍历请求列表）
+            obs = self.Users[i].get_obs(self.sys_time, delta_t=1000)
+            user_obs[i][0] = obs[0] / 2000
+            user_obs[i][1] = (obs[1] - 2.4) / (240 - 2.4) if obs[1] != 0 else 0
+            user_obs[i][2] = obs[2] / 2000
+            user_obs[i][3] = (obs[3] - 2.4) / (240 - 2.4) if obs[3] != 0 else 0
+            user_obs[i][4] = obs[4] / 60
+            user_obs[i][5] = obs[5] / 60
+            action = th.from_numpy(np.array(obs[6]))
             action_one_hot = one_hot(self.n_action, action).numpy()
             user_obs[i][6: 6 + self.n_action] = action_one_hot
-            user_obs[i][6 + self.n_action] = (self.Users[i].get_obs(self.sys_time, delta_t=1000)[7] - self.min_band) / (self.max_band - self.min_band) if (self.Users[i].get_obs(self.sys_time, delta_t=1000))[7] != 0 else 0
-            user_obs[i][6 + self.n_action + 1] = (self.Users[i].get_obs(self.sys_time, delta_t=1000)[8] - self.min_band) / (self.max_band - self.min_band) if (self.Users[i].get_obs(self.sys_time, delta_t=1000))[8] != 0 else 0
+            user_obs[i][6 + self.n_action] = (obs[7] - self.min_band) / (self.max_band - self.min_band) if obs[7] != 0 else 0
+            user_obs[i][6 + self.n_action + 1] = (obs[8] - self.min_band) / (self.max_band - self.min_band) if obs[8] != 0 else 0
         user_obs = th.from_numpy(user_obs)
         return user_obs ############
 

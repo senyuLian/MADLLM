@@ -1,4 +1,5 @@
 import random
+from collections import defaultdict
 from types import SimpleNamespace
 import numpy as np
 import pytest
@@ -358,6 +359,87 @@ def test_environment_is_drained_only_after_queues_and_gpu_are_idle():
     assert env.is_drained()
 
 
+def test_expired_query_cleanup_only_scans_newly_expired_bins():
+    from AR_env.BaseStation import Histogram
+
+    env = object.__new__(Env)
+    env.sys_time = 1600
+    env._cleaned_bin_count = 0
+    env.BaseStation = SimpleNamespace(Histogram=Histogram())
+    env.Qos_memory = []
+    env.User_Qos_memory = []
+    env._resolved_queries_by_step = defaultdict(int)
+    histogram = env.BaseStation.Histogram
+
+    def make_query(query_id, bin_index):
+        return SimpleNamespace(
+            id=query_id,
+            user_id=0,
+            geneTime=bin_index * 200 - 1000,
+            end_time=-1,
+            end_flag=False,
+            softddl=1000,
+            hardddl=2000,
+            QoS=-1,
+            User_QoS=-1,
+            t_ep=-1,
+        )
+
+    for bin_index in range(6):
+        histogram.add_in_gram(make_query(bin_index, bin_index))
+
+    # sys_time=1600 -> bin_ID_now=8 -> cleanup_limit=3, only bins 0..2 expire.
+    env._cleanup_expired_queries()
+    assert env._cleaned_bin_count == 3
+    assert [len(histogram.query_bins[i]) for i in range(6)] == [0, 0, 0, 1, 1, 1]
+    assert len(env.User_Qos_memory) == 3
+    assert [entry[4] - entry[3] for entry in env.User_Qos_memory] == [2000, 2000, 2000]
+
+    # Calling again at the same time does not revisit already-cleaned bins.
+    env._cleanup_expired_queries()
+    assert env._cleaned_bin_count == 3
+    assert len(env.User_Qos_memory) == 3
+
+    # Advancing time only cleans the newly expired bins 3..5.
+    env.sys_time = 2300
+    env._cleanup_expired_queries()
+    assert env._cleaned_bin_count == 6
+    assert all(len(bin_) == 0 for bin_ in histogram.query_bins)
+    assert len(env.User_Qos_memory) == 6
+
+
+def test_environment_get_obs_calls_user_get_obs_once_per_user():
+    env = object.__new__(Env)
+    env.max_user_num = 2
+    env.n_obs = 24
+    env.n_action = 16
+    env.sys_time = 5000
+    env.min_band = 5000
+    env.max_band = 100000
+
+    class CountingUser:
+        def __init__(self):
+            self.calls = 0
+
+        def get_obs(self, cur_time, delta_t):
+            assert cur_time == 5000
+            assert delta_t == 1000
+            self.calls += 1
+            return (100.0, 12.0, 200.0, 0.0, 12.0, 6.0, 3, 60000.0, 40000.0)
+
+    env.Users = [CountingUser(), CountingUser()]
+    obs = env.get_obs()
+
+    assert [user.calls for user in env.Users] == [1, 1]
+    assert obs.shape == (2, 24)
+    assert np.isclose(obs[0, 0].item(), 100.0 / 2000)
+    assert np.isclose(obs[0, 1].item(), (12.0 - 2.4) / (240 - 2.4))
+    assert obs[0, 3].item() == 0.0
+    assert obs[0, 6 + 3].item() == 1.0
+    assert np.isclose(obs[0, 6 + 16].item(), (60000.0 - 5000) / (100000 - 5000))
+    assert np.isclose(obs[0, 6 + 16 + 1].item(), (40000.0 - 5000) / (100000 - 5000))
+
+
 def test_final_action_schedules_user_stop_even_without_new_queries():
     env = object.__new__(Env)
     env.sys_time = 1000
@@ -400,6 +482,105 @@ def test_evaluator_drains_environment_and_finalizes_all_reward_steps():
     assert runner.env.realstopflag
     assert result['episodes_len'] == 4
     assert np.isclose(result['sum'], sum(query[1] for query in runner.env.User_Qos_memory))
+
+
+def test_dataset_getitem_returns_independent_copies():
+    pool = ExperiencePool()
+    for timestep in range(4):
+        pool.add(
+            agent_id=0,
+            pre_r=0.0,
+            state=_state(float(timestep)),
+            action=1,
+            reward=float(timestep),
+            agent_active=True,
+            done=timestep == 3,
+            episode_id=0,
+            timestep=timestep,
+        )
+    dataset = ExperienceDataset(pool, gamma=1.0, scale=1.0, max_length=2)
+
+    sample = dataset[0]
+    sample[2][0, 0] = 123.0
+    assert dataset[0][2][0, 0] == 0.0
+
+
+def test_reward_callback_observes_current_evaluation_timestep():
+    config = get_config(cfg._module_dir / 'config.json')
+    config['env_config']['n_agent'] = 1
+    config['AR_env_config']['max_user_num'] = 1
+    config['AR_env_config']['user_arrive_time'] = [0]
+    config['AR_env_config']['fixed_band'] = [60000]
+    config['AR_env_config']['user_active_time'] = 4
+    config['AR_env_config']['user_band_trace'] = 'fix'
+    config['RL_config']['max_seq_length'] = 4
+
+    class FixedPolicy:
+        def clear_dq(self):
+            pass
+
+        def eval(self):
+            pass
+
+        def sample(self, _agent_id, _pre_r, _state, _target_return, _timestep, forced_action=None):
+            return 1 if forced_action is None else forced_action
+
+    runner = Runner(config)
+    observed_steps = []
+
+    def process_reward(reward):
+        observed_steps.append(runner.t_ep)
+        return reward
+
+    runner.evaluate_on_AR_Env(
+        SimpleNamespace(seed=7, gamma=1.0, ablate_pre_r=False),
+        FixedPolicy(),
+        target_return=0.1,
+        process_reward_fn=process_reward,
+    )
+
+    assert observed_steps == [1, 3, 3, 4]
+    assert runner.t_ep == 4
+
+
+def test_evaluator_restores_training_mode_after_evaluation():
+    config = get_config(cfg._module_dir / 'config.json')
+    config['env_config']['n_agent'] = 1
+    config['AR_env_config']['max_user_num'] = 1
+    config['AR_env_config']['user_arrive_time'] = [0]
+    config['AR_env_config']['fixed_band'] = [60000]
+    config['AR_env_config']['user_active_time'] = 4
+    config['AR_env_config']['user_band_trace'] = 'fix'
+    config['RL_config']['max_seq_length'] = 4
+
+    class ModePolicy:
+        def __init__(self):
+            self.training = True
+
+        def clear_dq(self):
+            pass
+
+        def eval(self):
+            self.training = False
+
+        def train(self):
+            self.training = True
+
+        def sample(self, _agent_id, _pre_r, _state, _target_return, _timestep, forced_action=None):
+            return 1 if forced_action is None else forced_action
+
+    args = SimpleNamespace(seed=7, gamma=1.0, ablate_pre_r=False)
+    policy = ModePolicy()
+    runner = Runner(config)
+    runner.evaluate_on_AR_Env(args, policy, target_return=0.1)
+    assert runner.env.is_drained()
+    assert policy.training
+
+    # A model that was already in eval mode must stay in eval mode.
+    policy.eval()
+    runner.evaluate_on_AR_Env(args, policy, target_return=0.1)
+    assert runner.env.is_drained()
+    assert not policy.training
 
 
 def test_joint_evaluator_calls_policy_once_per_environment_timestep():
@@ -520,3 +701,42 @@ def test_online_sampling_uses_global_multi_agent_history():
     model.clear_dq()
     model.sample(1, 0.0, state, target_return=0.0, timestep=1)
     assert plm.seen_lengths[-1] == 12
+
+
+def test_serial_sampling_excludes_reserved_action_zero():
+    class DummyEncoder(torch.nn.Module):
+        def forward(self, value):
+            return tuple(value[..., index:index + 1] for index in range(9))
+
+    class ZeroPLM(torch.nn.Module):
+        def forward(self, inputs_embeds, **_kwargs):
+            return {'last_hidden_state': torch.zeros_like(inputs_embeds)}
+
+    model = OfflineRLPolicy(
+        state_feature_dim=1,
+        bitrate_levels=4,
+        state_encoder=DummyEncoder(),
+        plm=ZeroPLM(),
+        plm_embed_size=4,
+        max_length=2,
+        max_ep_len=3,
+        device='cpu',
+    )
+    with torch.no_grad():
+        model.action_head.weight.zero_()
+        model.action_head.bias.copy_(torch.tensor([100.0, 0.0, 0.0, 0.0]))
+    state = torch.zeros(1, 1, 9)
+
+    for timestep in range(3):
+        action = model.sample(0, 0.0, state, target_return=0.0, timestep=timestep)
+        assert 1 <= action < 4
+
+    # Action 0's logit must not be able to underflow the valid classes.
+    action, logprob = model._sample(torch.tensor([120.0, 0.0, 0.0, 0.0]))
+    assert 1 <= action < 4
+    assert np.isfinite(logprob)
+
+    with pytest.raises(ValueError, match='forced_action'):
+        model.sample(
+            0, 0.0, state, target_return=0.0, timestep=0, forced_action=0
+        )

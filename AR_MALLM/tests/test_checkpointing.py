@@ -81,6 +81,57 @@ def test_experiment_name_summarizes_training_settings():
         '_ret1_pen0.5_pre1'
     )
 
+    args.batch_size = 2
+    args.joint = True
+    assert _experiment_name(args) == (
+        'lora8_w20_g1_sfd256_lr0.0001_wd0.0001_wu2000_ep10_seed100003'
+        '_ret1_pen0.5_pre1_bs2_joint'
+    )
+
+
+def test_policy_tracks_backbone_dtype_after_cast_and_weight_assignment():
+    model = _policy(max_ep_len=3, rank=-1)
+    state = torch.zeros(1, 1, 24)
+    fp32_weights = {name: weight.clone() for name, weight in model.plm.state_dict().items()}
+
+    action = model.sample(0, 0.0, state, target_return=0.0, timestep=0)
+    assert 1 <= action < 16
+    assert model._plm_input_dtype(torch.float32) == torch.float32
+
+    model.plm.to(dtype=torch.bfloat16)
+    model.clear_dq()
+
+    action = model.sample(0, 0.0, state, target_return=0.0, timestep=0)
+    assert 1 <= action < 16
+    assert model._plm_input_dtype(torch.float32) == torch.bfloat16
+
+    model.plm.load_state_dict(fp32_weights, assign=True)
+    model.clear_dq()
+
+    action = model.sample(0, 0.0, state, target_return=0.0, timestep=0)
+    assert 1 <= action < 16
+    assert model._plm_input_dtype(torch.float32) == torch.float32
+
+
+def test_full_checkpoint_saved_after_forward_loads_in_fresh_instance(tmp_path):
+    args = SimpleNamespace(rank=-1)
+    source = _policy(max_ep_len=3, rank=-1)
+    state = torch.zeros(1, 1, 24)
+    with torch.no_grad():
+        action = source.sample(0, 0.0, state, target_return=0.0, timestep=0)
+    assert 1 <= action < 16
+    assert '_plm_input_dtype_source' not in source.state_dict()
+
+    with torch.no_grad():
+        source.action_head.weight.fill_(0.75)
+    save_model(args, source, tmp_path)
+
+    restored = _policy(max_ep_len=3, rank=-1)
+    load_model(args, restored, tmp_path)
+
+    assert torch.equal(restored.action_head.weight, source.action_head.weight)
+    assert '_plm_input_dtype_source' not in restored.state_dict()
+
 
 def test_lora_checkpoint_loads_existing_adapter_and_resizes_timestep(tmp_path):
     args = SimpleNamespace(rank=2)

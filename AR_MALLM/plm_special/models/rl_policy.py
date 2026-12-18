@@ -146,21 +146,14 @@ class OfflineRLPolicy(nn.Module):
         returns = returns.to(self.device)
         timesteps = timesteps.to(self.device)
 
-        agent_id_embeddings = self.embed_agent_id(agent_ids)
-        if self.use_pre_r:
-            pre_r_embeddings = self.embed_pre_r(pre_rs)
-        else:
-            pre_r_embeddings = torch.zeros_like(agent_id_embeddings)
-        action_embeddings = self.embed_action(actions)
-        returns_embeddings = self.embed_return(returns)
         # Keep the (batch, sequence, embedding) dimensions even for a one-step
         # sequence. A bare squeeze() collapses valid dimensions when length == 1.
         time_embeddings = self.embed_timestep(timesteps.long())
-
-        agent_id_embeddings = agent_id_embeddings + time_embeddings
-        pre_r_embeddings = pre_r_embeddings + time_embeddings
-        action_embeddings = action_embeddings + time_embeddings
-        returns_embeddings = returns_embeddings + time_embeddings
+        agent_id_embeddings = self.embed_agent_id(agent_ids) + time_embeddings
+        action_embeddings = self.embed_action(actions) + time_embeddings
+        returns_embeddings = self.embed_return(returns) + time_embeddings
+        if self.use_pre_r:
+            pre_r_embeddings = self.embed_pre_r(pre_rs) + time_embeddings
 
         # Step 2: process states using UserObsEncoder
         states = states.to(self.device)
@@ -287,8 +280,6 @@ class OfflineRLPolicy(nn.Module):
         if self.use_pre_r:
             pre_r_tensor = torch.as_tensor([pre_r], dtype=torch.float32, device=self.device).reshape(1, 1, 1)
             pre_r_embeddings = self.embed_pre_r(pre_r_tensor) + time_embeddings
-        else:
-            pre_r_embeddings = torch.zeros_like(agent_id_embeddings)
 
         delay_emb = self.embed_delay(state_features[0]) + time_embeddings
         throughput_emb = self.embed_throughput(state_features[1]) + time_embeddings
@@ -358,9 +349,9 @@ class OfflineRLPolicy(nn.Module):
             bitrate, _ = self._sample(action_pred)
         else:
             bitrate = int(forced_action)
-            if not 0 <= bitrate < self.bitrate_levels:
+            if not 1 <= bitrate < self.bitrate_levels:
                 raise ValueError(
-                    f'forced_action must be in [0, {self.bitrate_levels - 1}], got {bitrate}'
+                    f'forced_action must be in [1, {self.bitrate_levels - 1}], got {bitrate}'
                 )
 
         # compute action embeddings 
@@ -380,7 +371,18 @@ class OfflineRLPolicy(nn.Module):
         self.history_dq.clear()
 
     def _sample(self, logits):
-        pi = F.softmax(logits.detach(), dim=-1).cpu().numpy()
-        idx = random.choices(np.arange(pi.size), pi)[0]
-        lgprob = np.log(pi[idx])
+        # Active AR clients may only choose actions 1..bitrate_levels-1.
+        # Action 0 is reserved by the environment for inactive clients
+        # (see Env.get_avail_actions) and would be a no-op that skips query
+        # generation if applied to an active client. Slice out action 0 before
+        # softmax so a high action-0 logit cannot underflow the valid classes.
+        flat_logits = logits.detach().reshape(-1).float()
+        if flat_logits.numel() <= 1:
+            raise ValueError('at least two action classes are required for sampling')
+        probabilities = F.softmax(flat_logits[1:], dim=-1).cpu().numpy()
+        idx = random.choices(
+            range(1, probabilities.size + 1),
+            weights=probabilities,
+        )[0]
+        lgprob = np.log(probabilities[idx - 1])
         return idx, lgprob

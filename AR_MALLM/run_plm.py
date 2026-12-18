@@ -82,12 +82,16 @@ def _fit_timestep_embedding(model, state_dict, key):
 
 def _experiment_name(args):
     rank = f'lora{args.rank}' if args.rank > 0 else 'full'
+    batch_size = getattr(args, 'batch_size', 1)
+    # Keep the historical directory name for batch_size=1 so existing CLI
+    # checkpoints stay discoverable; only batched runs get a distinct suffix.
+    batch_suffix = f'_bs{batch_size}' if batch_size != 1 else ''
     joint_suffix = '_joint' if getattr(args, 'joint', False) else ''
     return (
         f'{rank}_w{args.w}_g{args.gamma:g}_sfd{args.state_feature_dim}'
         f'_lr{args.lr:g}_wd{args.weight_decay:g}_wu{args.warmup_steps}'
         f'_ep{args.num_epochs}_seed{args.seed}_ret{args.target_return_scale:g}'
-        f'_pen{args.penalty:g}_pre{int(args.use_pre_r)}{joint_suffix}'
+        f'_pen{args.penalty:g}_pre{int(args.use_pre_r)}{batch_suffix}{joint_suffix}'
     )
 
 
@@ -190,12 +194,14 @@ def _resolve_experiment(args):
     models_dir = model_root / dataset_name / experiment_name
     results_dir = Path(cfg.results_dir) / dataset_name / experiment_name
     if args.run_id is None:
-        legacy_models_dir = model_root / f'{dataset}_ss_{args.sample_step}' / (
-            f'rank_{args.rank}_w_{args.w}_gamma_{args.gamma}_sfd_{args.state_feature_dim}'
-            f'_lr_{args.lr}_wd_{args.weight_decay}_warm_{args.warmup_steps}_epochs_{args.num_epochs}_seed_{args.seed}'
-            f'_return_scale_{args.target_return_scale}_penalty_{args.penalty}_use_pre_r_{int(args.use_pre_r)}'
-        )
-        model_dirs = (models_dir, legacy_models_dir)
+        model_dirs = (models_dir,)
+        if args.batch_size == 1:
+            legacy_models_dir = model_root / f'{dataset}_ss_{args.sample_step}' / (
+                f'rank_{args.rank}_w_{args.w}_gamma_{args.gamma}_sfd_{args.state_feature_dim}'
+                f'_lr_{args.lr}_wd_{args.weight_decay}_warm_{args.warmup_steps}_epochs_{args.num_epochs}_seed_{args.seed}'
+                f'_return_scale_{args.target_return_scale}_penalty_{args.penalty}_use_pre_r_{int(args.use_pre_r)}'
+            )
+            model_dirs = (models_dir, legacy_models_dir)
     else:
         models_dir = models_dir / args.run_id
         results_dir = results_dir / model_name / args.run_id
@@ -690,7 +696,10 @@ def parse_args(argv=None):
     parser.add_argument('--warmup-steps', type=int, default=cfg.warmup_steps)
     parser.add_argument('--num-epochs', type=int, default=cfg.num_epochs)
     parser.add_argument('--eval-per-epoch', type=int, default=cfg.eval_per_epoch)
-    parser.add_argument('--batch-size', type=int, default=cfg.batch_size, help='windows per batch, currently fixed to 1')
+    parser.add_argument(
+        '--batch-size', type=int, default=cfg.batch_size,
+        help='windows per batch; serial mode requires 1, joint mode supports batching',
+    )
     parser.add_argument('--grad-accum-steps', type=int, default=cfg.grad_accum_steps)
     parser.add_argument('--grad-norm-clip', type=float, default=cfg.grad_norm_clip)
     parser.add_argument('--seed', type=int, default=cfg.seed)
@@ -777,8 +786,13 @@ def parse_args(argv=None):
         parser.error('--num-epochs must be positive')
     if args.eval_per_epoch <= 0:
         parser.error('--eval-per-epoch must be positive')
-    if args.batch_size != 1:
-        parser.error('the AR policy requires --batch-size 1. Use --grad-accum-steps to adjust the effective batch size')
+    if args.batch_size <= 0:
+        parser.error('--batch-size must be positive')
+    if not args.joint and args.batch_size != 1:
+        parser.error(
+            'the serial AR policy requires --batch-size 1. Use --grad-accum-steps '
+            'to adjust the effective batch size, or --joint for batched joint windows'
+        )
     if args.grad_accum_steps <= 0:
         parser.error('--grad-accum-steps must be positive')
     if args.grad_norm_clip <= 0:

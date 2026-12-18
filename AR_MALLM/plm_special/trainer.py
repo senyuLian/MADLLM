@@ -47,9 +47,12 @@ class Trainer:
 
         self.model.train()
         self.optimizer.zero_grad(set_to_none=True)
+        running_loss_sum = 0.0
         for step, batch in enumerate(self.dataloader):
             train_loss = self.train_step(batch)
-            train_losses.append(train_loss.item())
+            train_loss_value = train_loss.item()
+            train_losses.append(train_loss_value)
+            running_loss_sum += train_loss_value
 
             # perform gradient accumulation update
             group_start = (step // self.grad_accum_steps) * self.grad_accum_steps
@@ -62,8 +65,8 @@ class Trainer:
                 if self.lr_scheduler is not None:
                     self.lr_scheduler.step()
 
-            if step % report_loss_per_steps == 0:                
-                mean_train_loss = np.mean(train_losses)
+            if step % report_loss_per_steps == 0:
+                mean_train_loss = running_loss_sum / len(train_losses)
                 print(f'Step {step} - mean train loss {mean_train_loss:>9f}')
 
         logs['time/training'] = time.time() - train_start

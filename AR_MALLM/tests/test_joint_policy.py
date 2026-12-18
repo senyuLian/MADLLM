@@ -200,3 +200,48 @@ def test_joint_trainer_runs_a_complete_optimizer_step():
     assert len(losses) == 1
     assert np.isfinite(losses[0])
     assert np.isfinite(logs['training/train_loss_mean'])
+
+
+def test_joint_trainer_supports_batch_size_greater_than_one():
+    active_mask = np.ones((4, 5), dtype=np.bool_)
+    actions = np.tile(np.asarray([1, 2, 3, 4, 5]), (4, 1))
+    joint_data = {
+        'format': 'joint-abrl-v1',
+        'metadata': {
+            'num_episodes': 1,
+            'num_steps': 4,
+            'num_agents': 5,
+            'num_actions': 16,
+            'state_dim': 24,
+            'pre_r_included': False,
+        },
+        'episodes': [{
+            'episode_id': 0,
+            'states': np.zeros((4, 5, 24), dtype=np.float32),
+            'actions': actions,
+            'active_mask': active_mask,
+            'forced_action_mask': np.zeros((4, 5), dtype=np.bool_),
+            'policy_mask': active_mask.copy(),
+            'team_rewards': np.asarray([0.0, 1.0, 2.0, 3.0], dtype=np.float32),
+            'client_rewards': np.zeros((4, 5), dtype=np.float32),
+            'dones': np.asarray([False, False, False, True]),
+        }],
+    }
+    dataset = JointExperienceDataset(joint_data, max_length=3, sample_step=1, scale=1.0)
+    assert len(dataset) == 2
+    model = _policy()
+    trainer = Trainer(
+        args=None,
+        model=model,
+        optimizer=torch.optim.AdamW(model.parameters(), lr=1e-4),
+        exp_dataset=dataset,
+        loss_fn=CrossEntropyLoss(),
+        device='cpu',
+        batch_size=2,
+    )
+
+    logs, losses = trainer.train_epoch()
+
+    assert len(losses) == 1
+    assert np.isfinite(losses[0])
+    assert np.isfinite(logs['training/train_loss_mean'])

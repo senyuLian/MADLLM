@@ -9,7 +9,7 @@ from plm_special.models.qwen3 import Qwen3Model
 from plm_special.models.low_rank import peft_model
 from plm_special.models.opt import OPTModel
 from plm_special.models.t5 import T5Model
-from plm_special.utils.plm_utils import load_plm
+from plm_special.utils.plm_utils import create_device_map_for_llama, load_plm
 
 
 BACKENDS = [
@@ -171,3 +171,25 @@ def test_gpt2_checkpoint_load_preserves_dtype_with_device_options(tmp_path):
     )
 
     assert model.get_input_embeddings().weight.dtype == torch.bfloat16
+
+
+def test_llama_device_map_uses_configured_layer_count():
+    device_map = create_device_map_for_llama('cuda:0', 'cuda:1', num_hidden_layers=28)
+    layer_keys = [key for key in device_map if key.startswith('layers.')]
+
+    assert len(layer_keys) == 28
+    assert 'layers.27' in device_map
+    assert 'layers.28' not in device_map
+    assert device_map['embed_tokens'] == 'cuda:0'
+    assert device_map['layers.0'] == 'cuda:0'
+    assert device_map['layers.27'] == 'cuda:1'
+    assert device_map['norm'] == 'cuda:1'
+
+    three_device_map = create_device_map_for_llama(
+        'cuda:0', 'cuda:2', device_middle_side='cuda:1', num_hidden_layers=30,
+    )
+    assert len([key for key in three_device_map if key.startswith('layers.')]) == 30
+    assert three_device_map['layers.29'] == 'cuda:2'
+    assert {three_device_map[f'layers.{i}'] for i in range(30)} == {
+        'cuda:0', 'cuda:1', 'cuda:2',
+    }

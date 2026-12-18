@@ -126,15 +126,22 @@ def _checkpoint_dtype_kwargs(model_config):
     return {'dtype': checkpoint_dtype}
 
 
-def create_device_map_for_llama(device_input_side: str, device_output_side: str, device_middle_side: str=None):
+def create_device_map_for_llama(
+    device_input_side: str,
+    device_output_side: str,
+    device_middle_side: str = None,
+    num_hidden_layers: int = 32,
+):
     """
-    Create device map for llama. The device map is used to evenly split the llama model into two/three parts on two devices.
-    Currently configured for the 32-layer Llama 3 8B checkpoint.
-    :param device_input_side: The device for the split of model that receives the input (e.g., 'cuda:0').
-    :param device_output_side: The device for the split of model that produces the output (e.g., 'cuda:1'). 
-    :param device_input_side: The device for the split of model that lies in the middle (e.g., 'cuda:2').
-    :param device_map
+    Create device map for a Llama model, splitting its layers evenly across
+    two or three devices.
+    :param device_input_side: Device for embedding/input-side layers (e.g. 'cuda:0').
+    :param device_output_side: Device for norm/output-side layers (e.g. 'cuda:1').
+    :param device_middle_side: Optional device for middle layers (e.g. 'cuda:2').
+    :param num_hidden_layers: Number of transformer blocks from the model config.
     """
+    if not isinstance(num_hidden_layers, int) or num_hidden_layers <= 0:
+        raise ValueError(f'num_hidden_layers must be a positive integer, got {num_hidden_layers}')
     device_map = {
         'embed_tokens': device_input_side
     }
@@ -142,8 +149,9 @@ def create_device_map_for_llama(device_input_side: str, device_output_side: str,
         device_list = [device_input_side, device_output_side]
     else:
         device_list = [device_input_side, device_middle_side, device_output_side]
-    for i in range(32):  # Llama 3 8B has 32 transformer blocks.
-        device_map[f'layers.{i}'] = device_list[i // math.ceil(32 / len(device_list))]
+    layers_per_device = math.ceil(num_hidden_layers / len(device_list))
+    for i in range(num_hidden_layers):
+        device_map[f'layers.{i}'] = device_list[i // layers_per_device]
     device_map['norm'] = device_output_side
     return device_map
 
@@ -181,7 +189,12 @@ def load_plm(model_name, model_path, specials_to_add = None, **kwargs):
     device_output_side = kwargs.pop('device_output_side', None)
     device_middle_side = kwargs.pop('device_middle_side', None)
     if 'llama' in model_name and device_input_side is not None and device_output_side is not None:
-        device_map = create_device_map_for_llama(device_input_side, device_output_side, device_middle_side)
+        device_map = create_device_map_for_llama(
+            device_input_side,
+            device_output_side,
+            device_middle_side,
+            num_hidden_layers=model_config.num_hidden_layers,
+        )
         model = model_class.model.from_pretrained(
             model_path,
             config=model_config,
