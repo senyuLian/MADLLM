@@ -202,7 +202,7 @@ def _extract_text_backbone(model):
 def _enable_early_exit(backbone):
     original_forward = backbone.forward
 
-    def forward(*args, stop_layer_idx=-1, **kwargs):
+    def forward(self, *args, stop_layer_idx=-1, **kwargs):
         layer_count = len(backbone.layers)
         layers_to_run = _layers_to_run(layer_count, stop_layer_idx)
         kwargs['use_cache'] = False
