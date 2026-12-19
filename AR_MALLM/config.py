@@ -111,7 +111,7 @@ class Config:
         },
         'mistral': {
             '7b-v0.3': 32,
-            'ministral-3-8b-base-2512': 36,
+            'ministral-3-8b-base-2512': 34,
         },
         'qwen3': {
             '0.6b-base': 28,
