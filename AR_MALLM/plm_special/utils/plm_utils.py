@@ -11,8 +11,7 @@ import types
 from pathlib import Path
 from typing import Any, List, Optional
 from collections import namedtuple
-from transformers.modeling_utils import PreTrainedModel
-from transformers.tokenization_utils import PreTrainedTokenizer
+from transformers import PreTrainedModel, PreTrainedTokenizer
 from transformers import BertConfig, BertTokenizer, BertLMHeadModel,\
                          RobertaConfig, RobertaTokenizer, RobertaForCausalLM, \
                          AlbertTokenizer, AlbertConfig, AlbertForMaskedLM, \

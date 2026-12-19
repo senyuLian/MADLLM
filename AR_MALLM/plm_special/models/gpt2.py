@@ -7,7 +7,14 @@ import torch.utils.checkpoint
 from transformers.models.gpt2.modeling_gpt2 import GPT2PreTrainedModel, GPT2Block
 from transformers.modeling_outputs import BaseModelOutputWithPastAndCrossAttentions
 from transformers.utils import add_start_docstrings, logging
-from transformers.utils.model_parallel_utils import get_device_map, assert_device_map
+try:
+    from transformers.utils.model_parallel_utils import get_device_map, assert_device_map
+except ImportError:  # removed in transformers v5; parallelize() is deprecated
+    def get_device_map(*args, **kwargs):
+        raise NotImplementedError('model parallel helpers were removed in transformers v5')
+
+    def assert_device_map(*args, **kwargs):
+        raise NotImplementedError('model parallel helpers were removed in transformers v5')
 
 
 

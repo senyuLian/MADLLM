@@ -6,7 +6,14 @@ import torch
 import torch.nn as nn
 from transformers.models.t5.modeling_t5 import T5PreTrainedModel, T5Stack, T5Config
 from transformers.utils import add_start_docstrings, logging
-from transformers.utils.model_parallel_utils import get_device_map, assert_device_map
+try:
+    from transformers.utils.model_parallel_utils import get_device_map, assert_device_map
+except ImportError:  # removed in transformers v5; parallelize() is deprecated
+    def get_device_map(*args, **kwargs):
+        raise NotImplementedError('model parallel helpers were removed in transformers v5')
+
+    def assert_device_map(*args, **kwargs):
+        raise NotImplementedError('model parallel helpers were removed in transformers v5')
 from transformers.modeling_outputs import BaseModelOutput, Seq2SeqModelOutput
 
 
