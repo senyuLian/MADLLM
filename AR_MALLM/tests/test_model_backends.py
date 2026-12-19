@@ -1,15 +1,20 @@
 import pytest
 import torch
-from transformers import GPT2Config, LlamaConfig, MistralConfig, OPTConfig, Qwen3Config, T5Config
+from transformers import (
+    GPT2Config, LlamaConfig, MinistralConfig, MistralConfig, OPTConfig, Qwen3Config, T5Config,
+)
 
 from plm_special.models.gpt2 import GPT2Model
 from plm_special.models.llama import LlamaModel
 from plm_special.models.mistral import MistralModel
+from plm_special.models.ministral import MinistralModel
 from plm_special.models.qwen3 import Qwen3Model
 from plm_special.models.low_rank import peft_model
 from plm_special.models.opt import OPTModel
 from plm_special.models.t5 import T5Model
-from plm_special.utils.plm_utils import create_device_map_for_llama, load_plm
+from plm_special.utils.plm_utils import (
+    _resolve_model_class, create_device_map_for_llama, load_plm,
+)
 
 
 BACKENDS = [
@@ -41,6 +46,20 @@ BACKENDS = [
             num_hidden_layers=2,
             num_attention_heads=2,
             num_key_value_heads=2,
+            max_position_embeddings=32,
+        ),
+    ),
+    (
+        'ministral',
+        MinistralModel,
+        MinistralConfig(
+            vocab_size=32,
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            head_dim=8,
             max_position_embeddings=32,
         ),
     ),
@@ -131,7 +150,7 @@ def test_supported_backend_lora_backward(name, model_class, config):
 
 @pytest.mark.parametrize(
     'name,model_class,config',
-    [BACKENDS[1], BACKENDS[3]],
+    [item for item in BACKENDS if item[0] in ('llama', 'qwen3')],
     ids=['llama', 'qwen3'],
 )
 def test_decoder_lora_preserves_bfloat16_base_dtype(name, model_class, config):
@@ -171,6 +190,23 @@ def test_gpt2_checkpoint_load_preserves_dtype_with_device_options(tmp_path):
     )
 
     assert model.get_input_embeddings().weight.dtype == torch.bfloat16
+
+
+def test_mistral_type_dispatches_ministral_checkpoints(tmp_path):
+    MinistralConfig(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=8,
+        max_position_embeddings=32,
+    ).save_pretrained(tmp_path)
+
+    resolved = _resolve_model_class('mistral', str(tmp_path))
+
+    assert resolved.model is MinistralModel
 
 
 def test_llama_device_map_uses_configured_layer_count():

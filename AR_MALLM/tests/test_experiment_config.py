@@ -134,6 +134,7 @@ def test_joint_mode_defaults_to_joint_data_and_isolates_outputs(output_dirs):
     [
         ('llama', '3-8b-instruct', 'llama-3-8b-instruct'),
         ('mistral', '7b-v0.3', 'mistral-7b-v0.3'),
+        ('mistral', 'ministral-3-8b-base-2512', 'ministral-3-8b-base-2512'),
         ('qwen3', '0.6b-base', 'qwen3-0.6b-base'),
         ('qwen3', '1.7b-base', 'qwen3-1.7b-base'),
         ('qwen3', '4b-base', 'qwen3-4b-base'),

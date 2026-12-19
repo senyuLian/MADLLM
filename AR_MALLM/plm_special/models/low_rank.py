@@ -5,6 +5,7 @@ from peft.utils.save_and_load import load_peft_weights
 TARGET_MODULES = {
     'llama': ["q_proj", "v_proj"],
     'mistral': ["q_proj", "v_proj"],
+    'ministral': ["q_proj", "v_proj"],
     'qwen3': ["q_proj", "v_proj"],
     'opt': ["q_proj", "v_proj"],
     # GPT-2 uses one fused Conv1D projection for query/key/value.

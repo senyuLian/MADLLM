@@ -47,6 +47,7 @@ class Config:
         },
         'mistral': {
             '7b-v0.3': 'mistral-7b-v0.3',
+            'ministral-3-8b-base-2512': 'ministral-3-8b-base-2512',
         },
         'qwen3': {
             '0.6b-base': 'qwen3-0.6b-base',
@@ -75,6 +76,7 @@ class Config:
         },
         'mistral': {
             '7b-v0.3': 4096,
+            'ministral-3-8b-base-2512': 4096,
         },
         'qwen3': {
             '0.6b-base': 1024,
@@ -109,6 +111,7 @@ class Config:
         },
         'mistral': {
             '7b-v0.3': 32,
+            'ministral-3-8b-base-2512': 36,
         },
         'qwen3': {
             '0.6b-base': 28,

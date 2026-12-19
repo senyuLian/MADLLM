@@ -20,11 +20,13 @@ from transformers import BertConfig, BertTokenizer, BertLMHeadModel,\
                          ElectraConfig, ElectraForMaskedLM, ElectraTokenizer, \
                          GPTJConfig, GPTJForCausalLM, \
                          LlamaConfig, LlamaTokenizer, LlamaTokenizerFast, \
-                         MistralConfig, Qwen3Config, Qwen2Tokenizer
+                         MistralConfig, MinistralConfig, Qwen3Config, Qwen2Tokenizer, \
+                         AutoConfig, AutoTokenizer
 
 from plm_special.models.gpt2 import GPT2Model
 from plm_special.models.llama import LlamaModel
 from plm_special.models.mistral import MistralModel
+from plm_special.models.ministral import MinistralModel
 from plm_special.models.qwen3 import Qwen3Model
 from plm_special.models.opt import OPTModel
 from plm_special.models.t5 import T5Model
@@ -102,8 +104,14 @@ _MODEL_CLASSES = {
     }),
     "mistral": ModelClass(**{
         "config": MistralConfig,
-        "tokenizer": LlamaTokenizerFast,
+        "tokenizer": AutoTokenizer,
         "model": MistralModel,
+        "wrapper": None
+    }),
+    "ministral": ModelClass(**{
+        "config": MinistralConfig,
+        "tokenizer": AutoTokenizer,
+        "model": MinistralModel,
         "wrapper": None
     }),
     "qwen3": ModelClass(**{
@@ -117,6 +125,35 @@ _MODEL_CLASSES = {
 
 def get_model_class(plm_type: str):
     return _MODEL_CLASSES[plm_type]
+
+
+def _resolve_model_class(model_name: str, model_path: str):
+    """Select the backend matching the checkpoint's actual ``model_type``.
+
+    Mistral checkpoints may use either the ``mistral`` or ``ministral``
+    architecture while sharing the ``--plm-type mistral`` command-line family.
+    """
+    model_class = get_model_class(plm_type=model_name)
+    if model_name != 'mistral':
+        return model_class
+    model_type = AutoConfig.from_pretrained(model_path).model_type
+    if model_type == 'mistral':
+        return model_class
+    if model_type in _MODEL_CLASSES:
+        return _MODEL_CLASSES[model_type]
+    raise ValueError(
+        f'{model_path} uses unsupported Mistral architecture {model_type!r}; '
+        'convert it to a text-only mistral/ministral checkpoint'
+    )
+
+
+def _load_tokenizer(tokenizer_class, model_path: str):
+    try:
+        return tokenizer_class.from_pretrained(model_path)
+    except Exception:
+        # Newer Mistral checkpoints may rely on a tokenizer class that is only
+        # resolvable through AutoTokenizer.
+        return AutoTokenizer.from_pretrained(model_path)
 
 
 def _checkpoint_dtype_kwargs(model_config):
@@ -170,7 +207,7 @@ def load_plm(model_name, model_path, specials_to_add = None, **kwargs):
         :obj:`model_config`: The config of the pretrained model.
         :obj:`wrapper`: The wrapper class of this plm.
     """
-    model_class = get_model_class(plm_type = model_name)
+    model_class = _resolve_model_class(model_name, model_path)
     model_config = model_class.config.from_pretrained(model_path)
     if 'torch_dtype' not in kwargs and 'dtype' not in kwargs:
         kwargs.update(_checkpoint_dtype_kwargs(model_config))
@@ -204,7 +241,7 @@ def load_plm(model_name, model_path, specials_to_add = None, **kwargs):
     else:
         model = model_class.model.from_pretrained(model_path, config=model_config, **kwargs)
     
-    tokenizer = model_class.tokenizer.from_pretrained(model_path) 
+    tokenizer = _load_tokenizer(model_class.tokenizer, model_path)
     print("If tokenizer is loaded: ",tokenizer.encode("hello world"),"\n")
 
     wrapper = model_class.wrapper
@@ -229,7 +266,7 @@ def load_plm_from_config(config: Any):
         :obj:`model_config`: The wrapper class of this plm.
     """
     plm_config = config.plm
-    model_class = get_model_class(plm_type = plm_config.model_name)
+    model_class = _resolve_model_class(plm_config.model_name, plm_config.model_path)
     model_config = model_class.config.from_pretrained(plm_config.model_path)
     # you can change huggingface model_config here
     if 'gpt' in plm_config.model_name: # add pad token for gpt
@@ -240,7 +277,7 @@ def load_plm_from_config(config: Any):
         config=model_config,
         **_checkpoint_dtype_kwargs(model_config),
     )
-    tokenizer = model_class.tokenizer.from_pretrained(plm_config.model_path)
+    tokenizer = _load_tokenizer(model_class.tokenizer, plm_config.model_path)
     wrapper = model_class.wrapper
     model, tokenizer = add_special_tokens(model, tokenizer, specials_to_add=config.plm.specials_to_add)
     return model, tokenizer, model_config, wrapper
