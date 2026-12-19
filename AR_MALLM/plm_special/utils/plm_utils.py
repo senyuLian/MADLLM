@@ -4,8 +4,11 @@ The registry originated from OpenPrompt, but policy training does not require
 OpenPrompt tokenizer wrappers.
 """
 
+import gc
 import math
 import logging
+import types
+from pathlib import Path
 from typing import Any, List, Optional
 from collections import namedtuple
 from transformers.modeling_utils import PreTrainedModel
@@ -21,10 +24,10 @@ from transformers import BertConfig, BertTokenizer, BertLMHeadModel,\
                          GPTJConfig, GPTJForCausalLM, \
                          LlamaConfig, LlamaTokenizer, LlamaTokenizerFast, \
                          MistralConfig, MinistralConfig, Qwen3Config, Qwen2Tokenizer, \
-                         AutoConfig, AutoTokenizer
+                         AutoConfig, AutoModel, AutoTokenizer
 
 from plm_special.models.gpt2 import GPT2Model
-from plm_special.models.llama import LlamaModel
+from plm_special.models.llama import LlamaModel, _layers_to_run
 from plm_special.models.mistral import MistralModel
 from plm_special.models.ministral import MinistralModel
 from plm_special.models.qwen3 import Qwen3Model
@@ -127,6 +130,18 @@ def get_model_class(plm_type: str):
     return _MODEL_CLASSES[plm_type]
 
 
+def _mistral_class_from_config(model_name: str, auto_config):
+    model_type = auto_config.model_type
+    if model_type == 'mistral':
+        return get_model_class(plm_type=model_name)
+    if model_type in _MODEL_CLASSES:
+        return _MODEL_CLASSES[model_type]
+    raise ValueError(
+        f'unsupported Mistral architecture {model_type!r}; '
+        'expected a text-only mistral/ministral checkpoint'
+    )
+
+
 def _resolve_model_class(model_name: str, model_path: str):
     """Select the backend matching the checkpoint's actual ``model_type``.
 
@@ -136,24 +151,95 @@ def _resolve_model_class(model_name: str, model_path: str):
     model_class = get_model_class(plm_type=model_name)
     if model_name != 'mistral':
         return model_class
-    model_type = AutoConfig.from_pretrained(model_path).model_type
-    if model_type == 'mistral':
-        return model_class
-    if model_type in _MODEL_CLASSES:
-        return _MODEL_CLASSES[model_type]
-    raise ValueError(
-        f'{model_path} uses unsupported Mistral architecture {model_type!r}; '
-        'convert it to a text-only mistral/ministral checkpoint'
-    )
+    auto_config = AutoConfig.from_pretrained(model_path)
+    return _mistral_class_from_config(model_name, auto_config)
 
 
 def _load_tokenizer(tokenizer_class, model_path: str):
     try:
         return tokenizer_class.from_pretrained(model_path)
-    except Exception:
+    except Exception as first_error:
         # Newer Mistral checkpoints may rely on a tokenizer class that is only
-        # resolvable through AutoTokenizer.
-        return AutoTokenizer.from_pretrained(model_path)
+        # resolvable through AutoTokenizer, and some releases require optional
+        # mistral-common dependencies. PreTrainedTokenizerFast can read the
+        # bundled tokenizer.json directly as a last resort.
+        try:
+            return AutoTokenizer.from_pretrained(model_path)
+        except Exception:
+            tokenizer_file = Path(model_path) / 'tokenizer.json'
+            if tokenizer_file.is_file():
+                from transformers import PreTrainedTokenizerFast
+                try:
+                    return PreTrainedTokenizerFast(tokenizer_file=str(tokenizer_file))
+                except Exception:
+                    pass
+            raise first_error
+
+
+def _extract_text_backbone(model):
+    get_decoder = getattr(model, 'get_decoder', None)
+    if callable(get_decoder):
+        try:
+            decoder = get_decoder()
+        except Exception:
+            decoder = None
+        if decoder is not None and hasattr(decoder, 'layers'):
+            return decoder
+    inner = getattr(model, 'model', None)
+    candidates = (
+        getattr(model, 'language_model', None),
+        getattr(inner, 'language_model', None),
+        getattr(getattr(inner, 'language_model', None), 'model', None),
+    )
+    for candidate in candidates:
+        if candidate is not None and hasattr(candidate, 'layers'):
+            return candidate
+    raise ValueError(
+        f'cannot locate the text backbone in {type(model).__name__}; '
+        'expected a language_model decoder with transformer layers'
+    )
+
+
+def _enable_early_exit(backbone):
+    original_forward = backbone.forward
+
+    def forward(*args, stop_layer_idx=-1, **kwargs):
+        layer_count = len(backbone.layers)
+        layers_to_run = _layers_to_run(layer_count, stop_layer_idx)
+        kwargs['use_cache'] = False
+        if layers_to_run == layer_count:
+            return original_forward(*args, **kwargs)
+        original_layer_count = backbone.config.num_hidden_layers
+        backbone.config.num_hidden_layers = layers_to_run
+        try:
+            return original_forward(*args, **kwargs)
+        finally:
+            backbone.config.num_hidden_layers = original_layer_count
+
+    backbone.forward = types.MethodType(forward, backbone)
+    return backbone
+
+
+def _load_mistral3_text_backbone(model_path: str, outer_config, **kwargs):
+    """Load the text backbone of a multimodal Mistral3 checkpoint.
+
+    Mistral3 checkpoints wrap the text model under ``language_model`` together
+    with a Pixtral vision tower. Training only needs the text decoder, so the
+    wrapper is discarded after extracting the backbone.
+    """
+    if 'torch_dtype' not in kwargs and 'dtype' not in kwargs:
+        dtype_kwargs = (
+            _checkpoint_dtype_kwargs(outer_config)
+            or _checkpoint_dtype_kwargs(outer_config.text_config)
+        )
+        kwargs.update(dtype_kwargs)
+    full_model = AutoModel.from_pretrained(model_path, config=outer_config, **kwargs)
+    backbone = _extract_text_backbone(full_model)
+    if backbone is not full_model:
+        del full_model
+        gc.collect()
+    _enable_early_exit(backbone)
+    return backbone, backbone.config
 
 
 def _checkpoint_dtype_kwargs(model_config):
@@ -207,7 +293,26 @@ def load_plm(model_name, model_path, specials_to_add = None, **kwargs):
         :obj:`model_config`: The config of the pretrained model.
         :obj:`wrapper`: The wrapper class of this plm.
     """
-    model_class = _resolve_model_class(model_name, model_path)
+    device_input_side = kwargs.pop('device_input_side', None)
+    device_output_side = kwargs.pop('device_output_side', None)
+    device_middle_side = kwargs.pop('device_middle_side', None)
+
+    if model_name == 'mistral':
+        auto_config = AutoConfig.from_pretrained(model_path)
+        if auto_config.model_type == 'mistral3':
+            model, model_config = _load_mistral3_text_backbone(
+                model_path, auto_config, **kwargs
+            )
+            tokenizer = _load_tokenizer(AutoTokenizer, model_path)
+            print("If tokenizer is loaded: ", tokenizer.encode("hello world"), "\n")
+            model, tokenizer = add_special_tokens(
+                model, tokenizer, specials_to_add=specials_to_add
+            )
+            return model, tokenizer, model_config, None
+        model_class = _mistral_class_from_config(model_name, auto_config)
+    else:
+        model_class = _resolve_model_class(model_name, model_path)
+
     model_config = model_class.config.from_pretrained(model_path)
     if 'torch_dtype' not in kwargs and 'dtype' not in kwargs:
         kwargs.update(_checkpoint_dtype_kwargs(model_config))
@@ -222,9 +327,6 @@ def load_plm(model_name, model_path, specials_to_add = None, **kwargs):
         model_config.is_decoder = True
 
     # model = model_class.model.from_pretrained(model_path)
-    device_input_side = kwargs.pop('device_input_side', None)
-    device_output_side = kwargs.pop('device_output_side', None)
-    device_middle_side = kwargs.pop('device_middle_side', None)
     if 'llama' in model_name and device_input_side is not None and device_output_side is not None:
         device_map = create_device_map_for_llama(
             device_input_side,
@@ -266,6 +368,17 @@ def load_plm_from_config(config: Any):
         :obj:`model_config`: The wrapper class of this plm.
     """
     plm_config = config.plm
+    if plm_config.model_name == 'mistral':
+        auto_config = AutoConfig.from_pretrained(plm_config.model_path)
+        if auto_config.model_type == 'mistral3':
+            model, model_config = _load_mistral3_text_backbone(
+                plm_config.model_path, auto_config
+            )
+            tokenizer = _load_tokenizer(AutoTokenizer, plm_config.model_path)
+            model, tokenizer = add_special_tokens(
+                model, tokenizer, specials_to_add=config.plm.specials_to_add
+            )
+            return model, tokenizer, model_config, None
     model_class = _resolve_model_class(plm_config.model_name, plm_config.model_path)
     model_config = model_class.config.from_pretrained(plm_config.model_path)
     # you can change huggingface model_config here
