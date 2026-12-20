@@ -44,6 +44,7 @@ class Config:
     plm_model_dirs = {
         'llama': {
             '3-8b-instruct': 'llama-3-8b-instruct',
+            '3-8b-base': 'llama-3-8b-base',
         },
         'mistral': {
             '7b-v0.3': 'mistral-7b-v0.3',
@@ -67,6 +68,7 @@ class Config:
         },
         'llama': {
             '3-8b-instruct': 4096,
+            '3-8b-base': 4096,
         },
         't5-lm': {
             'base': 768,
@@ -102,6 +104,7 @@ class Config:
         },
         'llama': {
             '3-8b-instruct': 32,
+            '3-8b-base': 32,
         },
         't5-lm': { 
             'base': 12,
