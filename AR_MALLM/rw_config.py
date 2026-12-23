@@ -145,5 +145,10 @@ def get_config(filename):
     return config
 
 
+def get_bs_agent_id(config):
+    scene = config['AR_env_config']
+    return scene['max_user_num'] if scene.get('BS_alg') == 'rl' else None
+
+
 if __name__ == '__main__':
     init_config_file()

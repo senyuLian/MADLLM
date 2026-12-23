@@ -1,9 +1,6 @@
-import random
-
 import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from plm_special.models.rl_policy import OfflineRLPolicy
 
@@ -73,8 +70,9 @@ class JointOfflineRLPolicy(OfflineRLPolicy):
             active_mask.to(dtype=torch.float32).unsqueeze(-1)
         ) + time_embeddings.unsqueeze(2)
 
-        state_features = self.state_encoder(
-            states.reshape(batch_size, sequence_length * num_agents, state_dim)
+        state_features = self._encode_states(
+            states.reshape(batch_size, sequence_length * num_agents, state_dim),
+            client_ids.reshape(batch_size, sequence_length * num_agents),
         )
         feature_projections = (
             self.embed_delay,
@@ -174,7 +172,7 @@ class JointOfflineRLPolicy(OfflineRLPolicy):
             device=self.action_head.weight.device,
             dtype=self.action_head.weight.dtype,
         )
-        return self.action_head(query_states)
+        return self._action_logits(query_states, torch.arange(self.num_agents, device=query_states.device))
 
     def sample_joint(
         self,
@@ -183,6 +181,7 @@ class JointOfflineRLPolicy(OfflineRLPolicy):
         target_return,
         timestep,
         forced_actions=None,
+        avail_actions=None,
     ):
         states = torch.as_tensor(states, dtype=torch.float32, device=self.device)
         if states.ndim == 2:
@@ -203,6 +202,15 @@ class JointOfflineRLPolicy(OfflineRLPolicy):
             )
         if not active_mask.any():
             raise ValueError('at least one client must be active for a joint decision')
+
+        if avail_actions is not None:
+            avail_actions = torch.as_tensor(
+                avail_actions, dtype=torch.bool, device=self.action_head.weight.device,
+            )
+            if avail_actions.shape != (self.num_agents, self.bitrate_levels):
+                raise ValueError(
+                    f'avail_actions must have shape ({self.num_agents}, {self.bitrate_levels})'
+                )
 
         target_return = torch.as_tensor(
             target_return, dtype=torch.float32, device=self.device
@@ -258,7 +266,9 @@ class JointOfflineRLPolicy(OfflineRLPolicy):
             device=self.action_head.weight.device,
             dtype=self.action_head.weight.dtype,
         )
-        logits = self.action_head(query_states).reshape(self.num_agents, self.bitrate_levels)
+        logits = self._action_logits(
+            query_states, torch.arange(self.num_agents, device=query_states.device),
+        ).reshape(self.num_agents, self.bitrate_levels)
 
         forced_actions = forced_actions or {}
         unknown_forced_ids = set(forced_actions).difference(range(self.num_agents))
@@ -271,21 +281,10 @@ class JointOfflineRLPolicy(OfflineRLPolicy):
                 if agent_id in forced_actions:
                     raise ValueError(f'cannot force an action for inactive client {agent_id}')
                 continue
-            if agent_id in forced_actions:
-                action = int(forced_actions[agent_id])
-                if not 1 <= action < self.bitrate_levels:
-                    raise ValueError(
-                        f'forced action must be in [1, {self.bitrate_levels - 1}], got {action}'
-                    )
-                actions[agent_id] = action
-                continue
-
-            probabilities = F.softmax(logits[agent_id, 1:].detach().float(), dim=-1)
-            sampled = random.choices(
-                range(1, self.bitrate_levels),
-                weights=probabilities.cpu().numpy(),
-            )[0]
-            actions[agent_id] = sampled
+            available = avail_actions[agent_id] if avail_actions is not None else None
+            actions[agent_id], _ = self._sample(
+                logits[agent_id], agent_id, available, forced_actions.get(agent_id),
+            )
 
         action_tensor = torch.as_tensor(
             actions, dtype=torch.float32, device=self.device

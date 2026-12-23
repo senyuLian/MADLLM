@@ -1,6 +1,9 @@
 import numpy as np
 
 
+BS_ACTION_COUNT = 15  # no-op plus seven batch sizes for each of two models
+
+
 class Histogram(object):
     def __init__(self):
         self.query_bins = []

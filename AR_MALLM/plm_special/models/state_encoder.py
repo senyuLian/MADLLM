@@ -1,3 +1,4 @@
+import torch
 import torch.nn as nn
 
 class UserObsEncoder(nn.Module):
@@ -58,3 +59,17 @@ class UserObsEncoder(nn.Module):
 
         # 返回所有编码特征（可用于拼接或进一步处理）
         return features1, features2, features3, features4, features5, features6, features_action, features_band1, features_band2
+
+
+class BaseStationObsEncoder(UserObsEncoder):
+    """Encode the base station's own observation fields with separate weights."""
+
+    def forward(self, observations):
+        # The base station stores its action one-hot first, then eight scalars.
+        action_end = self.n_action
+        first_scalars_end = action_end + 6
+        return super().forward(torch.cat((
+            observations[..., action_end:first_scalars_end],
+            observations[..., :action_end],
+            observations[..., first_scalars_end:],
+        ), dim=-1))

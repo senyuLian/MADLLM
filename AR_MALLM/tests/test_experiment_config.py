@@ -10,7 +10,7 @@ import torch
 from transformers import GPT2Config
 
 from config import cfg
-from make_exp_pool import build_experience_pool
+from make_exp_pool import build_experience_pool, build_joint_experience_data, collect_base_station_records
 from plm_special.models.gpt2 import GPT2Model
 from run_plm import (
     _epoch_due,
@@ -239,15 +239,18 @@ def test_adapt_selects_checkpoint_by_evaluation_indicator(tmp_path, monkeypatch)
     assert saved_best_weights == [1.0, 2.0]
 
 
-def test_profile_trains_and_evaluates_with_matching_snapshots(tmp_path, output_dirs, monkeypatch):
+def _install_tiny_backbone(tmp_path, monkeypatch, n_positions):
     monkeypatch.setattr(cfg, 'plm_dir', str(tmp_path / 'plm'))
     backbone = tmp_path / 'plm' / 'gpt2' / 'small'
-    model = GPT2Model(GPT2Config(vocab_size=2, n_positions=64, n_embd=8, n_layer=1, n_head=2))
+    model = GPT2Model(GPT2Config(vocab_size=2, n_positions=n_positions, n_embd=8, n_layer=1, n_head=2))
     model.save_pretrained(backbone)
     write_json(backbone / 'vocab.json', {'<|endoftext|>': 0, '<pad>': 1})
     (backbone / 'merges.txt').write_text('#version: 0.2\n', encoding='utf-8')
     write_json(backbone / 'tokenizer_config.json', {'pad_token': '<pad>'})
 
+
+def test_profile_trains_and_evaluates_with_matching_snapshots(tmp_path, output_dirs, monkeypatch):
+    _install_tiny_backbone(tmp_path, monkeypatch, n_positions=64)
     pool = build_experience_pool(_synthetic_records())
     pool.actions = [np.int64(action) for action in pool.actions]
     with (tmp_path / 'pool.pkl').open('wb') as file:
@@ -286,3 +289,46 @@ def test_profile_trains_and_evaluates_with_matching_snapshots(tmp_path, output_d
 
     with pytest.raises(FileExistsError, match='already exists'):
         run(parse_args([*command, '--adapt']))
+
+
+@pytest.mark.parametrize('joint,rank', [(False, 2), (True, -1)])
+def test_base_station_trains_and_evaluates(tmp_path, output_dirs, monkeypatch, joint, rank):
+    _install_tiny_backbone(tmp_path, monkeypatch, n_positions=256)
+    scene = get_config(cfg._module_dir / 'config.json')
+    scene['AR_env_config'].update(
+        BS_alg='rl', user_arrive_time=[0, 1000, 2000, 3000, 4000], user_active_time=5,
+    )
+    scene['RL_config']['max_seq_length'] = 9
+    records = collect_base_station_records(scene, num_episodes=1, seed=0)
+    if joint:
+        pool = build_joint_experience_data(records, scene)
+    else:
+        pool = build_experience_pool(records, bs_agent_id=5)
+    pool_path = tmp_path / 'pool.pkl'
+    with pool_path.open('wb') as file:
+        pickle.dump(pool, file)
+
+    scene['AR_env_config']['BS_alg'] = 'new_heur_inter'
+    scene_path = write_json(tmp_path / 'scene.json', scene)
+    profile = write_json(tmp_path / 'fit.json', {
+        'env_config': scene_path.name, 'exp_pool_path': pool_path.name,
+        'bs_agent': True, 'joint': joint, 'plm_size': 'small', 'rank': rank,
+        'num_epochs': 1, 'warmup_steps': 0, 'w': 2, 'state_feature_dim': 2,
+        'grad_accum_steps': 32, 'device': 'cpu',
+    })
+    command = ['--config', str(profile)]
+    run(parse_args([*command, '--adapt']))
+    train_file, = output_dirs[0].rglob('resolved_config.json')
+    train = json.loads(train_file.read_text(encoding='utf-8'))
+    assert train['environment']['env_config']['n_agent'] == 6
+    assert train['model']['bs_agent_id'] == 5
+
+    result = tmp_path / 'eval'
+    run(parse_args([*command, '--test', '--result-dir', str(result)]))
+    evaluation = json.loads((result / 'resolved_eval_config.json').read_text(encoding='utf-8'))
+    assert evaluation['evaluated_checkpoint'] == train['paths']['best_model_dir']
+    metrics = json.loads((result / 'evaluation_metrics.json').read_text(encoding='utf-8'))
+    assert np.isfinite(metrics['total_team_reward'])
+    decisions = json.loads((result / 'base_station_actions.json').read_text(encoding='utf-8'))
+    assert [decision['step'] for decision in decisions] == list(range(9))
+    assert all(0 <= decision['action'] <= 14 for decision in decisions)

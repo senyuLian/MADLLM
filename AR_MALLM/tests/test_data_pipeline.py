@@ -14,7 +14,7 @@ from plm_special.test import test_on_env
 from plm_special.data.dataset import ExperienceDataset, JointExperienceDataset
 from plm_special.data.exp_pool import ExperiencePool
 from plm_special.models.rl_policy import OfflineRLPolicy
-from plm_special.models.state_encoder import UserObsEncoder
+from plm_special.models.state_encoder import BaseStationObsEncoder, UserObsEncoder
 from plm_special.utils.utils import isolated_random_seed, process_batch
 from rw_config import get_config
 
@@ -55,6 +55,19 @@ def test_state_encoder_consumes_all_16_actions_and_both_bandwidths():
     assert features[6].item() == 1.0
     assert features[7].item() == 0.0
     assert features[8].item() == 2.0
+
+
+def test_base_station_observation_encodes_action_first_and_qos_last():
+    encoder = BaseStationObsEncoder(embed_dim=1)
+    for module in encoder.modules():
+        if isinstance(module, torch.nn.Linear):
+            torch.nn.init.ones_(module.weight)
+            torch.nn.init.zeros_(module.bias)
+
+    observation = torch.zeros(1, 1, 24)
+    observation[..., 0] = 1.0
+    observation[..., 16:] = torch.arange(1.0, 9.0)
+    assert [feature.item() for feature in encoder(observation)] == [1, 2, 3, 4, 5, 6, 1, 7, 8]
 
 
 def test_process_batch_preserves_batch_and_sequence_dimensions():

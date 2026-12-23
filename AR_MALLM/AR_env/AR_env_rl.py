@@ -1,13 +1,14 @@
 """AR/MEC simulation aligned with COMA-AR-5-FINAL (56d4db0)."""
 
 from .User import User, ObT, update_time
-from .BaseStation import BaseStation, Batch
+from .BaseStation import BS_ACTION_COUNT, BaseStation, Batch
 import numpy as np
 import torch as th
 import math
 from .assist_func import one_hot
 import copy
 from collections import defaultdict
+from rw_config import get_bs_agent_id
 
 
 class Env(object):
@@ -33,11 +34,12 @@ class Env(object):
 
         # 基站作为一个异构智能体加入: 用户下标 0..max_user_num-1, 基站下标 max_user_num
         # 原 COMA 训练方式 (BS_alg='new_heur_inter') 下不启用基站智能体, agent 数量仍为 max_user_num
-        self.use_bs_agent = (self.bs_alg_name == 'rl')
-        self.bs_agent_id = self.max_user_num
+        self.bs_agent_id = get_bs_agent_id(config)
+        self.use_bs_agent = self.bs_agent_id is not None
         self.n_agent = self.max_user_num + 1 if self.use_bs_agent else self.max_user_num
         self.last_bs_action = 0  # 基站上一步动作, 0 为 noop, 1..14 为 (size_log, model)
         self.bs_schedule_config = None  # 基站当前生效的调度配置 (size_log, model), None 表示 noop
+        self.bs_action_history = []
 
         self.Qos_memory = []  # 保存请求的用户以及QoS
         self.User_Qos_memory = []  # 保存用户角度的请求
@@ -209,7 +211,11 @@ class Env(object):
                 self.schedule_user_stop_if_due(user)
                 self.queries_num += len(user.cur_query_list)
         if self.use_bs_agent:
-            self.apply_bs_action(int(actions[self.bs_agent_id]))
+            bs_action = int(actions[self.bs_agent_id])
+            self.apply_bs_action(bs_action)
+            self.bs_action_history.append({
+                'step': step, 'timestamp': self.sys_time, 'action': bs_action,
+            })
 
     def check_finalized_rewards(self, decision_steps):
         for step in range(decision_steps):
@@ -356,7 +362,7 @@ class Env(object):
                         query.user_qos_compute()
                         self._record_query_qos(query)
 
-                if 0 < self.BaseStation.Histogram.compute() < gpu.batch.real_size and self.stopflag is True:
+                elif 0 < self.BaseStation.Histogram.compute() < gpu.batch.real_size and self.stopflag is True:
                     gpu.busy_flag = True
                     gpu.batch.size_log = int(np.log2(self.BaseStation.Histogram.compute())) + 1
                     gpu.batch.real_size = pow(2, gpu.batch.size_log)
@@ -404,7 +410,7 @@ class Env(object):
 
     def _bs_action_to_config(self, action):
         """将基站动作解码为 (size_log, model), 非法/空闲动作返回 None """
-        if action is None or action <= 0 or action >= 15:
+        if action is None or action <= 0 or action >= BS_ACTION_COUNT:
             return None
         k = int(action) - 1
         return k // 2, k % 2  # size_log 0..6, model 0/1
@@ -430,7 +436,7 @@ class Env(object):
         GPU 空闲时会按该配置自动连续启动新的 batch, 直到基站下次改变动作。
         """
         action = int(action)
-        self.last_bs_action = action if 0 <= action < 15 else 0
+        self.last_bs_action = action if 0 <= action < BS_ACTION_COUNT else 0
         if self.bs_alg_name != 'rl':
             return
         cfg = self._bs_action_to_config(action)
@@ -447,7 +453,12 @@ class Env(object):
                 self._schedule_bs_batch(gpu, size_log=cfg[0], model=cfg[1])
 
     def choose_action_NewHeuristic(self, gpu_id, a=0.5, k=0.5):
-        param = []
+        size_log, model = self.get_heuristic_bs_config(a, k)
+        self._schedule_bs_batch(self.BaseStation.gpu_cluster[gpu_id], size_log, model)
+        self.Batches.append([size_log, model, self.sys_time])
+
+    def get_heuristic_bs_config(self, a=0.5, k=0.5):
+        """Choose batch parameters without scheduling a batch."""
         nt = self.BaseStation.Histogram.compute()  # 计算当前直方图中的请求数量
         rt = self.estimate_arrival_rate(2000)
 
@@ -497,18 +508,8 @@ class Env(object):
             else:
                 QoS_tiny = (1 - (end_time_tiny - gene_time - 1000) / (2000 - 1000)) * 0.6
 
-            if QoS_full > QoS_tiny:
-                param.append(B_full)
-                param.append(1)
-            else:
-                param.append(B_tiny)
-                param.append(0)
-        else:
-            param.append(B_full)
-            param.append(1)
-        self.BaseStation.gpu_cluster[gpu_id].batch_flag = True
-        self.BaseStation.gpu_cluster[gpu_id].batch = Batch(size_log=param[0], model=param[1], gpu_type=1, throughputlist=self.throughput, gpu_process_up=self.gpu_process_up)
-        self.Batches.append(param + [self.sys_time])
+            return (B_full, 1) if QoS_full > QoS_tiny else (B_tiny, 0)
+        return B_full, 1
 
     def estimate_arrival_rate(self, delta_t):
         query_num = 0
@@ -619,7 +620,7 @@ class Env(object):
         # 基站: 0=noop 与 1..14 配置动作均可用 (配置可预设在 GPU 忙时, 待其空闲自动生效); 15 填充不可用
         if self.use_bs_agent:
             bs_avail = np.zeros(self.n_action)
-            bs_avail[0:15] = 1.0
+            bs_avail[:BS_ACTION_COUNT] = 1.0
             user_avail_actions[self.bs_agent_id] = bs_avail
         user_avail_actions = th.from_numpy(user_avail_actions)
         return user_avail_actions

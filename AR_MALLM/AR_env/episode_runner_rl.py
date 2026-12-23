@@ -52,7 +52,7 @@ class EpisodeRunner:
 
 
 
-    def run(self, test_mode):
+    def run(self, test_mode, *, save_records=True):
         self.reset()
 
         while True:
@@ -122,7 +122,7 @@ class EpisodeRunner:
         # 将当前episode数据添加到总数据中
         self.training_data.extend(self.current_episode_data)
         # 定期保存数据
-        if self.current_episode % 1 == 0:
+        if save_records:
             self.save_training_data(f'training_data_ep{self.current_episode}.json')
         self.current_episode += 1
         #############

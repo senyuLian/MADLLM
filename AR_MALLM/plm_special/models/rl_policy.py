@@ -6,6 +6,9 @@ import torch.nn.functional as F
 
 from collections import deque
 
+from AR_env.BaseStation import BS_ACTION_COUNT
+from plm_special.models.state_encoder import BaseStationObsEncoder
+
 
 def _model_context_limit(plm):
     """Return the PLM token limit when the model exposes one."""
@@ -54,6 +57,7 @@ class OfflineRLPolicy(nn.Module):
             which_layer=-1,  # for early stopping: specify which layer to stop
             use_pre_r=True,
             num_agents=5,
+            bs_agent_id=None,
             **kwargs
     ):
         super().__init__()
@@ -64,8 +68,14 @@ class OfflineRLPolicy(nn.Module):
             raise ValueError('num_agents must be positive')
         if max_length is not None and max_length <= 0:
             raise ValueError('max_length must be positive when provided')
+        if bs_agent_id is not None:
+            if not 0 <= bs_agent_id < num_agents:
+                raise ValueError('bs_agent_id must be a valid policy agent id')
+            if bitrate_levels != BS_ACTION_COUNT + 1:
+                raise ValueError('the base station policy requires a 16-class action space')
 
         self.num_agents = num_agents
+        self.bs_agent_id = bs_agent_id
         self.max_ep_len = max_ep_len
         self.bitrate_levels = bitrate_levels
         self.max_length = max_length
@@ -101,6 +111,13 @@ class OfflineRLPolicy(nn.Module):
         # =========== multimodal encoder (end) ===========
     
         self.action_head = nn.Linear(plm_embed_size, bitrate_levels).to(device_out)
+        self.bs_state_encoder = None
+        self.bs_action_head = None
+        if bs_agent_id is not None:
+            self.bs_state_encoder = BaseStationObsEncoder(
+                n_obs=state_encoder.n_obs, n_action=bitrate_levels, embed_dim=state_feature_dim,
+            ).to(device)
+            self.bs_action_head = nn.Linear(plm_embed_size, bitrate_levels).to(device_out)
 
         self.device = device
         self.device_out = device_out
@@ -130,8 +147,38 @@ class OfflineRLPolicy(nn.Module):
             self.embed_band1,
             self.embed_band2,
             self.action_head,
+            self.bs_state_encoder,
+            self.bs_action_head,
         ]
         self.modules_except_plm = nn.ModuleList([m for m in module_list if m is not None])
+
+    def _encode_states(self, states, agent_ids):
+        user_features = self.state_encoder(states)
+        if self.bs_state_encoder is None:
+            return user_features
+
+        is_bs = (torch.as_tensor(agent_ids, device=states.device) == self.bs_agent_id).unsqueeze(-1)
+        return tuple(
+            torch.where(is_bs, bs_feature, user_feature)
+            for bs_feature, user_feature in zip(self.bs_state_encoder(states), user_features)
+        )
+
+    def _legal_actions(self, agent_ids, device):
+        actions = torch.arange(self.bitrate_levels, device=device)
+        if self.bs_agent_id is None:
+            return actions > 0
+        is_bs = (torch.as_tensor(agent_ids, device=device) == self.bs_agent_id).unsqueeze(-1)
+        return torch.where(is_bs, actions < BS_ACTION_COUNT, actions > 0)
+
+    def _action_logits(self, hidden_states, agent_ids):
+        user_logits = self.action_head(hidden_states)
+        if self.bs_action_head is None:
+            return user_logits
+
+        agent_ids = torch.as_tensor(agent_ids, device=user_logits.device)
+        is_bs = (agent_ids == self.bs_agent_id).unsqueeze(-1)
+        logits = torch.where(is_bs, self.bs_action_head(hidden_states), user_logits)
+        return logits.masked_fill(~self._legal_actions(agent_ids, logits.device), -torch.inf)
 
     def forward(self, agent_ids, pre_rs, states, actions, returns, timesteps, attention_mask=None):
 
@@ -158,7 +205,7 @@ class OfflineRLPolicy(nn.Module):
         # Step 2: process states using UserObsEncoder
         states = states.to(self.device)
         # state_encoder returns 9 features (features1-6, action_feat, band1, band2)
-        state_features = self.state_encoder(states)
+        state_features = self._encode_states(states, agent_ids.squeeze(-1))
         
         # Embed each feature separately and add time embeddings
         delay_emb = self.embed_delay(state_features[0]) + time_embeddings
@@ -243,7 +290,7 @@ class OfflineRLPolicy(nn.Module):
             device=self.action_head.weight.device,
             dtype=self.action_head.weight.dtype,
         )
-        action_pred = self.action_head(logits_used)
+        action_pred = self._action_logits(logits_used, agent_ids.squeeze(-1))
 
         return action_pred
 
@@ -255,6 +302,7 @@ class OfflineRLPolicy(nn.Module):
         target_return,
         timestep,
         forced_action=None,
+        avail_actions=None,
         **kwargs,
     ):
 
@@ -272,7 +320,7 @@ class OfflineRLPolicy(nn.Module):
 
         # Step 2: process state using UserObsEncoder
         state = state.to(self.device)
-        state_features = self.state_encoder(state)
+        state_features = self._encode_states(state, agent_id)
 
         # Embed each feature separately and add time embeddings
         agent_id_tensor = torch.as_tensor([agent_id], dtype=torch.float32, device=self.device).reshape(1, 1, 1)
@@ -343,16 +391,8 @@ class OfflineRLPolicy(nn.Module):
             device=self.action_head.weight.device,
             dtype=self.action_head.weight.dtype,
         )
-        action_pred = self.action_head(logits_used)
-        action_pred = action_pred.reshape(-1)
-        if forced_action is None:
-            bitrate, _ = self._sample(action_pred)
-        else:
-            bitrate = int(forced_action)
-            if not 1 <= bitrate < self.bitrate_levels:
-                raise ValueError(
-                    f'forced_action must be in [1, {self.bitrate_levels - 1}], got {bitrate}'
-                )
+        action_pred = self._action_logits(logits_used, agent_id)
+        bitrate, _ = self._sample(action_pred, agent_id, avail_actions, forced_action)
 
         # compute action embeddings 
         action_tensor = torch.zeros(1, 1, 1, dtype=torch.float32, device=self.device)
@@ -370,19 +410,23 @@ class OfflineRLPolicy(nn.Module):
     def clear_dq(self):
         self.history_dq.clear()
 
-    def _sample(self, logits):
-        # Active AR clients may only choose actions 1..bitrate_levels-1.
-        # Action 0 is reserved by the environment for inactive clients
-        # (see Env.get_avail_actions) and would be a no-op that skips query
-        # generation if applied to an active client. Slice out action 0 before
-        # softmax so a high action-0 logit cannot underflow the valid classes.
+    def _sample(self, logits, agent_id=-1, avail_actions=None, forced_action=None):
         flat_logits = logits.detach().reshape(-1).float()
-        if flat_logits.numel() <= 1:
-            raise ValueError('at least two action classes are required for sampling')
-        probabilities = F.softmax(flat_logits[1:], dim=-1).cpu().numpy()
-        idx = random.choices(
-            range(1, probabilities.size + 1),
-            weights=probabilities,
-        )[0]
-        lgprob = np.log(probabilities[idx - 1])
-        return idx, lgprob
+        mask = self._legal_actions(agent_id, flat_logits.device)
+        if avail_actions is not None:
+            available = torch.as_tensor(avail_actions, device=flat_logits.device, dtype=torch.bool)
+            if available.shape != mask.shape:
+                raise ValueError(f'avail_actions for agent {agent_id} must have shape {tuple(mask.shape)}')
+            mask = mask & available
+        if forced_action is not None:
+            action = int(forced_action)
+            if action != forced_action or not 0 <= action < self.bitrate_levels or not mask[action]:
+                raise ValueError(f'forced_action {forced_action} is unavailable for agent {agent_id}')
+            return action, 0.0
+
+        valid_actions = mask.nonzero(as_tuple=True)[0]
+        if valid_actions.numel() == 0:
+            raise ValueError(f'no action is available for active agent {agent_id}')
+        probabilities = F.softmax(flat_logits[valid_actions], dim=-1).cpu().numpy()
+        index = random.choices(range(probabilities.size), weights=probabilities)[0]
+        return int(valid_actions[index]), np.log(probabilities[index])

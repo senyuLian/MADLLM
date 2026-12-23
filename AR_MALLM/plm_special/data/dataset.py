@@ -1,6 +1,9 @@
 import numpy as np
 from torch.utils.data import Dataset
 
+from AR_env.BaseStation import BS_ACTION_COUNT
+from plm_special.data.exp_pool import validate_base_station_records
+
 
 def discount_returns(rewards, gamma, scale):
     """Compute reward-to-go for one episode."""
@@ -24,7 +27,8 @@ class ExperienceDataset(Dataset):
     to work through terminal flags or the legacy ``agent_actives`` field.
     """
 
-    def __init__(self, exp_pool, gamma=1.0, scale=10, max_length=30, sample_step=None):
+    def __init__(self, exp_pool, gamma=1.0, scale=10, max_length=30, sample_step=None, *,
+                 bs_agent_id=None):
         if len(exp_pool) == 0:
             raise ValueError('experience pool is empty')
         if not 0 <= gamma <= 1:
@@ -37,6 +41,14 @@ class ExperienceDataset(Dataset):
             sample_step = max_length
         if sample_step <= 0:
             raise ValueError('sample_step must be positive')
+
+        pool_bs_agent_id = getattr(exp_pool, 'bs_agent_id', None)
+        if bs_agent_id is None:
+            bs_agent_id = pool_bs_agent_id
+        if pool_bs_agent_id is not None and pool_bs_agent_id != bs_agent_id:
+            raise ValueError('experience pool base station id does not match the environment')
+        if bs_agent_id is not None:
+            validate_base_station_records(exp_pool, bs_agent_id)
 
         self.exp_pool = exp_pool
         self.exp_pool_size = len(exp_pool)
@@ -279,7 +291,7 @@ class ExperienceDataset(Dataset):
 
 
 class JointExperienceDataset(Dataset):
-    """Fixed-length windows over per-episode joint client trajectories."""
+    """Fixed-length windows over per-episode joint agent trajectories."""
 
     def __init__(self, joint_data, gamma=1.0, scale=10, max_length=30, sample_step=None):
         if joint_data.get('format') != 'joint-abrl-v1':
@@ -304,6 +316,11 @@ class JointExperienceDataset(Dataset):
         self.num_agents = int(self.metadata['num_agents'])
         self.num_actions = int(self.metadata['num_actions'])
         self.state_dim = int(self.metadata['state_dim'])
+        self.bs_agent_id = self.metadata.get('bs_agent_id')
+        if self.bs_agent_id is not None and (
+            self.bs_agent_id != self.num_agents - 1 or self.num_actions != BS_ACTION_COUNT + 1
+        ):
+            raise ValueError('joint data must place the base station last with a 16-class action space')
         if self.metadata.get('pre_r_included') is not False:
             raise ValueError('joint experience data must not include pre_r')
         if len(self.episodes) != self.metadata['num_episodes']:
@@ -361,15 +378,19 @@ class JointExperienceDataset(Dataset):
                 raise ValueError(f'episode {episode_id} states must be finite')
             if not np.isfinite(team_rewards).all() or not np.isfinite(client_rewards).all():
                 raise ValueError(f'episode {episode_id} rewards must be finite')
-            if not np.equal(actions, np.floor(actions)).all():
+            if not np.isfinite(actions).all() or not np.equal(actions, np.floor(actions)).all():
                 raise ValueError(f'episode {episode_id} actions must be integer class ids')
             if not np.array_equal(policy_mask, active_mask & ~forced_mask):
                 raise ValueError(f'episode {episode_id} has inconsistent policy mask')
             if not np.all(actions[~active_mask] == 0):
                 raise ValueError(f'episode {episode_id} inactive actions must use class 0')
-            if active_mask.any() and not np.all(
-                (actions[active_mask] >= 1) & (actions[active_mask] < self.num_actions)
-            ):
+            legal_actions = (actions >= 1) & (actions < self.num_actions)
+            if self.bs_agent_id is not None:
+                bs_actions = actions[:, self.bs_agent_id]
+                if not active_mask[:, self.bs_agent_id].all() or forced_mask[:, self.bs_agent_id].any():
+                    raise ValueError(f'episode {episode_id} must include a base station decision at every step')
+                legal_actions[:, self.bs_agent_id] = (bs_actions >= 0) & (bs_actions < BS_ACTION_COUNT)
+            if not legal_actions[active_mask].all():
                 raise ValueError(f'episode {episode_id} active action is outside the valid range')
             if policy_mask.any():
                 active_actions.extend(actions[policy_mask].astype(np.int64).tolist())
@@ -392,7 +413,7 @@ class JointExperienceDataset(Dataset):
             ))
 
         if not active_actions:
-            raise ValueError('joint experience data has no trainable client actions')
+            raise ValueError('joint experience data has no trainable actions')
         self.exp_dataset_info.update({
             'min_action': min(active_actions),
             'max_action': max(active_actions),

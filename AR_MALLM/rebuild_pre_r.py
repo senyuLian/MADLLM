@@ -29,7 +29,7 @@ import numpy as np
 
 from AR_env.AR_env_rl import Env
 from plm_special.data.exp_pool import ExperiencePool
-from rw_config import get_config
+from rw_config import get_bs_agent_id, get_config
 
 
 def replay_episode(config, episode_id, entries, verify=True):
@@ -215,6 +215,10 @@ def rebuild(args):
     config_path = args.env_config.expanduser().resolve()
     config = get_config(config_path)
     scene = config['AR_env_config']
+    if getattr(args, 'bs_agent', False):
+        scene['BS_alg'] = 'rl'
+    bs_agent_id = get_bs_agent_id(config)
+    num_agents = scene['max_user_num'] + int(bs_agent_id is not None)
     if args.penalty is not None:
         if not math.isfinite(args.penalty) or args.penalty < 0:
             raise ValueError('--penalty must be finite and nonnegative')
@@ -225,6 +229,9 @@ def rebuild(args):
     print(f'Using AR_env_config.penalty={scene["penalty"]:g}')
 
     pool = _load_pool(input_path)
+    pool_bs_agent_id = getattr(pool, 'bs_agent_id', None)
+    if pool_bs_agent_id is not None and pool_bs_agent_id != bs_agent_id:
+        raise ValueError('experience pool base station id does not match the environment')
     by_episode = _episode_entries(pool)
     episode_ids = sorted(by_episode)
     if args.episode_limit is not None:
@@ -240,10 +247,10 @@ def rebuild(args):
                     f'episode {episode_id} has timestep {timestep} outside '
                     f'[0, {config["RL_config"]["max_seq_length"]})'
                 )
-            if not 0 <= agent_id < scene['max_user_num']:
+            if not 0 <= agent_id < num_agents:
                 raise ValueError(
                     f'episode {episode_id} has agent_id {agent_id} outside '
-                    f'[0, {scene["max_user_num"]})'
+                    f'[0, {num_agents})'
                 )
         tasks.append((config, episode_id, entries, args.verify))
 
@@ -337,6 +344,7 @@ def rebuild(args):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--bs-agent', action='store_true', help='enable the base station agent during replay')
     parser.add_argument('--input', type=Path, required=True, help='source ExperiencePool pickle')
     parser.add_argument('--output', type=Path, required=True, help='output pickle (must differ from --input)')
     parser.add_argument(

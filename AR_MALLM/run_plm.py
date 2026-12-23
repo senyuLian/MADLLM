@@ -15,7 +15,7 @@ from AR_env.assist_func import save_variable
 # Compatibility for older pickled objects that used the pre-v4.26 module path.
 sys.modules.setdefault('transformers.generation_utils', transformers)
 
-from argparse import ArgumentParser, ArgumentDefaultsHelpFormatter
+from argparse import ArgumentParser, ArgumentDefaultsHelpFormatter, BooleanOptionalAction
 from pathlib import Path
 from pprint import pprint
 from types import SimpleNamespace
@@ -25,8 +25,8 @@ from torch.optim import AdamW
 from torch.optim.lr_scheduler import LambdaLR
 
 from config import cfg, profile_arguments
-from make_exp_pool import JOINT_OUTPUT_NAME
-from rw_config import get_config, resolve_config_path
+from make_exp_pool import default_experience_pool_path
+from rw_config import get_bs_agent_id, get_config, resolve_config_path
 from baseline_special.utils.constants import BITRATE_LEVELS
 from plm_special.trainer import Trainer
 from plm_special.evaluate import Runner
@@ -80,18 +80,19 @@ def _fit_timestep_embedding(model, state_dict, key):
         state_dict[key] = expanded_weight
 
 
-def _experiment_name(args):
+def _experiment_name(args, *, use_bs_agent=False):
     rank = f'lora{args.rank}' if args.rank > 0 else 'full'
     batch_size = getattr(args, 'batch_size', 1)
     # Keep the historical directory name for batch_size=1 so existing CLI
     # checkpoints stay discoverable; only batched runs get a distinct suffix.
     batch_suffix = f'_bs{batch_size}' if batch_size != 1 else ''
+    base_station_suffix = '_base_station' if use_bs_agent else ''
     joint_suffix = '_joint' if getattr(args, 'joint', False) else ''
     return (
         f'{rank}_w{args.w}_g{args.gamma:g}_sfd{args.state_feature_dim}'
         f'_lr{args.lr:g}_wd{args.weight_decay:g}_wu{args.warmup_steps}'
         f'_ep{args.num_epochs}_seed{args.seed}_ret{args.target_return_scale:g}'
-        f'_pen{args.penalty:g}_pre{int(args.use_pre_r)}{batch_suffix}{joint_suffix}'
+        f'_pen{args.penalty:g}_pre{int(args.use_pre_r)}{batch_suffix}{base_station_suffix}{joint_suffix}'
     )
 
 
@@ -123,7 +124,7 @@ def _profile_run_id(args, environment):
     # evaluating a saved run. They should not change its checkpoint lookup.
     excluded = {
         'config', 'env_config', 'print_config', 'adapt', 'test', 'run_id',
-        'model_dir', 'result_dir', 'device', 'device_out', 'device_mid',
+        'model_dir', 'result_dir', 'device', 'device_out', 'device_mid', 'bs_agent',
     }
     settings = {key: value for key, value in vars(args).items() if key not in excluded}
     identity = json.dumps([settings, _environment_settings(environment)], sort_keys=True, allow_nan=False)
@@ -131,11 +132,6 @@ def _profile_run_id(args, environment):
 
 
 def _resolve_experiment(args):
-    if args.exp_pool_path is None:
-        if getattr(args, 'joint', False):
-            args.exp_pool_path = str(Path(cfg.exp_pools_dir) / JOINT_OUTPUT_NAME)
-        else:
-            args.exp_pool_path = cfg.default_exp_pool_path
     if getattr(args, 'joint', False):
         args.use_pre_r = 0
 
@@ -146,7 +142,6 @@ def _resolve_experiment(args):
         supported = ', '.join(sizes)
         raise ValueError(f'{args.plm_type} does not support size {args.plm_size!r}. Choose from: {supported}')
 
-    args.exp_pool_path = str(Path(args.exp_pool_path).expanduser().resolve())
     explicit_environment = args.env_config is not None
     if explicit_environment:
         requested_environment = Path(args.env_config).expanduser().resolve()
@@ -157,6 +152,13 @@ def _resolve_experiment(args):
     environment = get_config(environment_path)
 
     scene = environment['AR_env_config']
+    if args.bs_agent is not None:
+        scene['BS_alg'] = 'rl' if args.bs_agent else 'new_heur_inter'
+    bs_agent_id = get_bs_agent_id(environment)
+    if args.exp_pool_path is None:
+        args.exp_pool_path = str(default_experience_pool_path(args.joint, bs_agent_id))
+    args.exp_pool_path = str(Path(args.exp_pool_path).expanduser().resolve())
+
     if args.penalty is None:
         args.penalty = scene['penalty']
     if type(args.penalty) not in (int, float) or not math.isfinite(args.penalty) or args.penalty < 0:
@@ -172,9 +174,14 @@ def _resolve_experiment(args):
         raise ValueError(
             f'the AR policy requires {BITRATE_LEVELS} actions and {BITRATE_LEVELS + 8} observation features'
         )
-    if environment['env_config']['n_agent'] < scene['max_user_num']:
+    if bs_agent_id is not None or args.bs_agent is False:
+        num_agents = scene['max_user_num'] + int(bs_agent_id is not None)
+        environment['env_config'].update(
+            n_agent=num_agents, n_state=num_agents * agent['n_obs'] + 2 * scene['max_user_num'],
+        )
+    elif environment['env_config']['n_agent'] < scene['max_user_num']:
         raise ValueError('env_config.n_agent must cover AR_env_config.max_user_num')
-    if getattr(args, 'joint', False) and environment['env_config']['n_agent'] != scene['max_user_num']:
+    elif args.joint and environment['env_config']['n_agent'] != scene['max_user_num']:
         raise ValueError(
             'joint policy requires env_config.n_agent to equal AR_env_config.max_user_num'
         )
@@ -189,13 +196,13 @@ def _resolve_experiment(args):
     dataset = Path(args.exp_pool_path).stem
     sample_step = args.sample_step if args.sample_step is not None else 'all'
     dataset_name = f'{dataset}_ss-{sample_step}'
-    experiment_name = _experiment_name(args)
+    experiment_name = _experiment_name(args, use_bs_agent=bs_agent_id is not None)
     model_root = Path(cfg.plm_ft_dir) / model_name
     models_dir = model_root / dataset_name / experiment_name
     results_dir = Path(cfg.results_dir) / dataset_name / experiment_name
     if args.run_id is None:
         model_dirs = (models_dir,)
-        if args.batch_size == 1:
+        if args.batch_size == 1 and bs_agent_id is None:
             legacy_models_dir = model_root / f'{dataset}_ss_{args.sample_step}' / (
                 f'rank_{args.rank}_w_{args.w}_gamma_{args.gamma}_sfd_{args.state_feature_dim}'
                 f'_lr_{args.lr}_wd_{args.weight_decay}_warm_{args.warmup_steps}_epochs_{args.num_epochs}_seed_{args.seed}'
@@ -399,7 +406,7 @@ def test(args, model, exp_dataset_info, model_dir, eval_process_reward_fn):
     print('Load model from:', model_dir)
     target_return = exp_dataset_info.max_return * args.target_return_scale
 
-    qos, std, all_std, _, ct_lst = runner.evaluate_on_AR_Env(
+    qos, std, all_std, team_reward, ct_lst = runner.evaluate_on_AR_Env(
         args, model, target_return, eval_process_reward_fn
     )
     config = args.runtime_config
@@ -413,11 +420,15 @@ def test(args, model, exp_dataset_info, model_dir, eval_process_reward_fn):
         save_variable(runner.env.Users[i].dense_rate_memory, result_dir / f'dense_{i}')
 
     save_variable(ct_lst, result_dir / 'ct_lst_test')
-    _write_snapshot(result_dir / 'evaluation_metrics.json', {
+    metrics = {
         'total_qos': float(qos),
         'user_qos_std': float(std),
         'stage_qos_std_sum': float(all_std),
-    })
+    }
+    if runner.env.use_bs_agent:
+        metrics['total_team_reward'] = float(team_reward)
+        _write_snapshot(result_dir / 'base_station_actions.json', runner.env.bs_action_history)
+    _write_snapshot(result_dir / 'evaluation_metrics.json', metrics)
     print('the test total qos = ' + str(qos))
     print('the std of users qos = ' + str(std))
     print('the all_std of users qos = ' + str(all_std))
@@ -440,6 +451,8 @@ def run(args):
             'or pass --exp-pool-path.'
         )
     config = args.runtime_config
+    bs_agent_id = get_bs_agent_id(config)
+    num_agents = config['env_config']['n_agent']
     
     # 1. set seed
     set_random_seed(args.seed)
@@ -463,9 +476,11 @@ def run(args):
             sample_step=args.sample_step,
         )
         metadata = exp_dataset.metadata
+        if exp_dataset.bs_agent_id != bs_agent_id:
+            raise ValueError('joint dataset base station id does not match the environment')
         expected_joint_shape = (
             config['RL_config']['max_seq_length'],
-            config['AR_env_config']['max_user_num'],
+            num_agents,
             config['agent_config']['n_obs'],
         )
         actual_joint_shape = (
@@ -488,12 +503,16 @@ def run(args):
             raise ValueError(
                 f'{exp_pool_path} contains joint data; run with --joint to use it'
             )
+        pool_bs_agent_id = getattr(exp_pool, 'bs_agent_id', None)
+        if pool_bs_agent_id is not None and pool_bs_agent_id != bs_agent_id:
+            raise ValueError('experience pool base station id does not match the environment')
         exp_dataset = ExperienceDataset(
             exp_pool,
             gamma=args.gamma,
             scale=args.scale,
             max_length=args.w,
             sample_step=args.sample_step,
+            bs_agent_id=bs_agent_id,
         )
     exp_dataset_info = SimpleNamespace(**exp_dataset.exp_dataset_info)
     if exp_dataset_info.min_action < 0 or exp_dataset_info.max_action >= BITRATE_LEVELS:
@@ -507,15 +526,7 @@ def run(args):
             f'experience states have {exp_dataset_info.state_dim} features; '
             f'config expects {expected_state_dim}'
         )
-    if args.joint:
-        num_agents = config['AR_env_config']['max_user_num']
-        if exp_dataset_info.num_agents != num_agents:
-            raise ValueError(
-                f'joint experience data has {exp_dataset_info.num_agents} clients; '
-                f'config expects {num_agents}'
-            )
-    else:
-        num_agents = config['env_config']['n_agent']
+    if not args.joint:
         if exp_dataset_info.min_agent_id < 0 or exp_dataset_info.max_agent_id >= num_agents:
             raise ValueError(
                 f'experience agent ids must be in [0, {num_agents - 1}], got '
@@ -606,10 +617,13 @@ def run(args):
         which_layer=args.which_layer,
         use_pre_r=bool(args.use_pre_r),
         num_agents=num_agents,
+        bs_agent_id=bs_agent_id,
     )
 
     snapshot['model'] = {
         'policy_mode': 'joint' if args.joint else 'serial',
+        'num_agents': num_agents,
+        'bs_agent_id': bs_agent_id,
         'backbone_dtype': backbone_dtype,
         'hidden_size': plm_embed_size,
         'timestep_embeddings': rl_policy.embed_timestep.num_embeddings,
@@ -661,6 +675,10 @@ def parse_args(argv=None):
     )
     parser.add_argument('--config', help='JSON experiment profile')
     parser.add_argument('--env-config', help='AR environment JSON file')
+    parser.add_argument(
+        '--bs-agent', action=BooleanOptionalAction,
+        help='include the base station in the policy (defaults to the environment setting)',
+    )
     parser.add_argument('--print-config', action='store_true', help='print resolved settings and paths without running')
     parser.add_argument('--run-id', help='isolate training and evaluation outputs under this name')
 
@@ -671,8 +689,8 @@ def parse_args(argv=None):
     )
     parser.add_argument(
         '--joint',
-        action='store_true',
-        help='train and evaluate one parallel action policy for all clients at each timestep',
+        action=BooleanOptionalAction, default=False,
+        help='train and evaluate one parallel action policy for all agents at each timestep',
     )
     parser.add_argument('--sample-step', type=int, help='采样步长', default=cfg.sample_step)
 

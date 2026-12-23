@@ -152,10 +152,10 @@ def profile_arguments(path, defaults):
         option = '--' + name.replace('_', '-')
         if value is None and defaults[name] is None:
             continue
-        if name == 'ablate_pre_r':
+        if name in {'ablate_pre_r', 'bs_agent', 'joint'}:
             if not isinstance(value, bool):
                 raise ValueError(f'{name} must be a JSON boolean')
-            arguments.append(option if value else '--no-ablate-pre-r')
+            arguments.append(option if value else '--no-' + option[2:])
             continue
         if name == 'use_pre_r' and isinstance(value, bool):
             value = int(value)

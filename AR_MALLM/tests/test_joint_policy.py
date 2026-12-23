@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 import torch
 from torch import nn
 from torch.nn import CrossEntropyLoss
@@ -7,11 +8,12 @@ from transformers import GPT2Config
 from plm_special.data.dataset import JointExperienceDataset
 from plm_special.models.gpt2 import GPT2Model
 from plm_special.models.joint_rl_policy import JointOfflineRLPolicy
+from plm_special.models.rl_policy import OfflineRLPolicy
 from plm_special.models.state_encoder import UserObsEncoder
 from plm_special.trainer import Trainer
 
 
-def _policy():
+def _policy(policy_type=JointOfflineRLPolicy, num_agents=5, bs_agent_id=None):
     plm = GPT2Model(GPT2Config(
         vocab_size=32,
         n_positions=256,
@@ -20,7 +22,7 @@ def _policy():
         n_layer=1,
         n_head=2,
     ))
-    return JointOfflineRLPolicy(
+    return policy_type(
         state_feature_dim=4,
         bitrate_levels=16,
         state_encoder=UserObsEncoder(n_obs=24, n_action=16, embed_dim=4),
@@ -29,7 +31,8 @@ def _policy():
         max_length=2,
         max_ep_len=5,
         device='cpu',
-        num_agents=5,
+        num_agents=num_agents,
+        bs_agent_id=bs_agent_id,
     )
 
 
@@ -86,6 +89,36 @@ def test_joint_sampling_returns_all_active_actions_and_one_history_step():
     assert 1 <= next_actions[0] < 16
     assert len(model.history_dq) == 2
     assert model.use_pre_r is False
+
+
+@pytest.mark.parametrize('policy_type', [OfflineRLPolicy, JointOfflineRLPolicy])
+def test_policy_respects_base_station_and_client_action_masks(policy_type):
+    model = _policy(policy_type, num_agents=2, bs_agent_id=1).eval()
+    states = torch.zeros(2, 24)
+    available = np.ones((2, 16), dtype=bool)
+
+    def sample(timestep):
+        if policy_type is JointOfflineRLPolicy:
+            return model.sample_joint(
+                states, [True, True], 0.0, timestep, avail_actions=available,
+            ).tolist()
+        return [
+            model.sample(agent_id, 0.0, states[agent_id].reshape(1, 1, 24), 0.0,
+                         timestep, avail_actions=available[agent_id])
+            for agent_id in range(2)
+        ]
+
+    with torch.no_grad():
+        for head in (model.action_head, model.bs_action_head):
+            head.weight.zero_()
+            head.bias.fill_(-200)
+        model.action_head.bias[[0, 15, 8]] = torch.tensor([200.0, 100.0, 0.0])
+        model.bs_action_head.bias[[15, 0, 2]] = torch.tensor([200.0, 100.0, 0.0])
+        assert sample(0) == [15, 0]
+
+        available[0, 15] = False
+        available[1, 0] = False
+        assert sample(1) == [8, 2]
 
 
 def test_joint_forward_handles_multiple_environment_steps():

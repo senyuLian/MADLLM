@@ -331,6 +331,19 @@ python run_plm.py --adapt --exp-pool-path artifacts/exp_pools/exp_pool.pkl --plm
 python run_plm.py --test --exp-pool-path artifacts/exp_pools/exp_pool.pkl --plm-type gpt2 --plm-size small --rank 8 --model-dir "path/to/checkpoint" --ablate-pre-r --pre-r-constant 0 --device cuda:0
 ```
 
+### 基站智能体训练与评估
+
+训练和评估时传入 `--bs-agent`，或在场景配置中设置 `AR_env_config.BS_alg` 为 `rl`。默认场景会把基站加入为第六个智能体。它与客户端共用语言模型骨干，使用独立的观测编码器和动作头。基站动作 `0` 为暂停自动调度，`1–14` 为批大小和业务推理模型的组合。基站的无操作记录会参与训练。
+
+以下命令从仓库根目录运行。第一条命令使用基站启发式调度，并从客户端可用动作中均匀采样，用于生成训练起步数据。第二条命令训练一轮，加载保存的检查点并开展整局仿真评估。
+
+```bash
+python AR_MALLM/make_exp_pool.py --bs-agent --joint --collect-episodes 20
+python AR_MALLM/run_plm.py --bs-agent --joint --adapt --test --plm-type gpt2 --plm-size small --rank 8 --w 8 --num-epochs 1
+```
+
+两个命令都省略 `--joint` 可走串行策略。已有包含基站动作的 JSON 轨迹时，可用 `--input-pattern` 指定轨迹文件。采集、训练和评估使用同一场景配置及公平性惩罚。单独评估时沿用训练参数，把 `--adapt --test` 换成 `--test`。评估目录中的 `evaluation_metrics.json` 会记录团队奖励，`base_station_actions.json` 会记录逐步实际执行的基站动作。
+
 ### 常用参数
 
 | 参数 | 默认值 | 说明 |
@@ -338,7 +351,8 @@ python run_plm.py --test --exp-pool-path artifacts/exp_pools/exp_pool.pkl --plm-
 | `--config` | 无 | 读取实验 JSON |
 | `--env-config` | `config.json` | 选择 AR 场景配置 |
 | `--print-config` | 关闭 | 查看生效参数和输出路径 |
-| `--joint` | 关闭 | 使用每环境时刻并行预测客户端动作的联合策略 |
+| `--bs-agent` | 由场景配置决定 | 将基站加入训练和评估 |
+| `--joint` | 关闭 | 使用每环境时刻并行预测智能体动作的联合策略 |
 | `--exp-pool-path` | 随策略模式选择 | 指定串行经验池或联合数据集路径 |
 | `--run-id` | 使用实验 JSON 时自动生成 | 指定运行子目录名称 |
 | `--plm-type` | `gpt2` | 模型家族 |
