@@ -1,11 +1,10 @@
 import os
 import json
-from AR_env_rl import Env
-from User import update_time
-from episode_batch import Episode_Batch
 import numpy as np
-from User import ObT
-import torch as th
+
+from .AR_env_rl import Env
+from .User import ObT
+from .episode_batch import Episode_Batch
 
 
 class EpisodeRunner:
@@ -25,8 +24,17 @@ class EpisodeRunner:
 
     def reset(self):
         self.t_ep = 0
-        self.batch = Episode_Batch(config=self.config)
         self.env = Env(self.config)
+        batch_config = dict(
+            self.config,
+            env_config={
+                **self.config['env_config'],
+                'n_agent': self.env.n_agent,
+                'n_state': self.env.n_obs * self.env.n_agent + 2 * self.env.max_user_num,
+            },
+            RL_config={**self.config['RL_config'], 'batch_size': 1},
+        )
+        self.batch = Episode_Batch(config=batch_config)
 
         # 清空当前episode数据
         self.current_episode_data = []
@@ -47,176 +55,65 @@ class EpisodeRunner:
     def run(self, test_mode):
         self.reset()
 
-        terminal_marked = False
         while True:
             self.env.start()
-            if (
-                self.t_ep >= self.t_ep_max
-                and not self.env.can_drain_after_action_horizon()
-            ):
-                raise RuntimeError(
-                    'max_seq_length reached before all users had a scheduled stop time'
+            if self.env.is_decision_time(self.t_ep):
+                obs = self.env.get_obs()
+                available = self.env.get_decision_avail_actions()
+                self.batch.update_batch('state', self.env.get_state(obs), self.t_ep)
+                self.batch.update_batch('obs', obs, self.t_ep)
+                self.batch.update_batch('avail_actions', available, self.t_ep)
+                t_env = self.t_env + self.t_ep if self.env.use_bs_agent else self.t_env
+                actions = self.mac.select_actions(
+                    self.batch, t_ep=self.t_ep, t_env=t_env, test_mode=test_mode
                 )
-
-            for i in range(self.env.max_user_num):
-                if self.env.Users[i].active_flag and self.t_ep < self.t_ep_max:
-                    self.env.user_active_flag[self.t_ep][i] = 1
-
-            is_stage_time = (
-                self.env.sys_time - update_time in self.env.stage_time
-                or self.env.sys_time in self.env.stage_time
-            )
-            if self.t_ep < self.t_ep_max and not self.env.stopflag and is_stage_time:
-
-                obs = self.env.get_obs()
-                state = self.env.get_state()
-                avail_actions = self.env.get_avail_actions()
-                self.batch.update_batch('state', state, self.t_ep)
-                self.batch.update_batch('obs', obs, self.t_ep)
-                self.batch.update_batch('avail_actions', avail_actions, self.t_ep)
-                actions = self.mac.select_actions(self.batch, t_ep=self.t_ep, t_env=self.t_env, test_mode=test_mode)
-
-                # New users execute the configured bootstrap action. Apply it
-                # before collecting the transition so the stored action is the
-                # action that actually reached the environment.
-                for user_id in list(self.env.newest_arrive_user):
-                    actions[0][user_id] = self.config['AR_env_config']['init_actions'][user_id]
-                    if (self.env.sys_time - update_time) in self.env.stage_time:
-                        self.env.newest_arrive_user.remove(user_id)
-
-                ############################
-                # 收集数据 - 在动作选择后
-                obs_numpy = obs.numpy() if hasattr(obs, 'numpy') else obs
-                actions_numpy = actions.numpy() if hasattr(actions, 'numpy') else actions
-                
-                for user_id in range(self.env.max_user_num):
-                    if self.env.Users[user_id].active_flag:
-                        data = {
-                            'episode': self.current_episode,
-                            'step': self.t_ep,
-                            'agent_id': user_id,
-                            'obs': obs_numpy[user_id].tolist(),
-                            'agent_action': int(actions_numpy[0][user_id]),
-                            'pre_r': float(
-                                self.env.get_tp_pre_add_r(self.t_ep - 1, user_id)
-                                if self.t_ep > 0 else 0.0
-                            ),
-                            'agent_active': True,
-                            'agent_done': False,
-                            'timestamp': self.env.sys_time,
-                            'agent_reward': 0.0,  # 稍后更新
-                            'reward': 0.0  # 稍后更新
-                        }
-                        self.current_episode_data.append(data)
-                
-                ##################
+                self.env.apply_decision(self.t_ep, actions[0])
+                for agent_id in np.flatnonzero(self.env.get_agent_active_mask()):
+                    agent_id = int(agent_id)
+                    self.current_episode_data.append({
+                        'episode': self.current_episode,
+                        'step': self.t_ep,
+                        'agent_id': agent_id,
+                        'obs': obs[agent_id].tolist(),
+                        'agent_action': int(actions[0][agent_id]),
+                        'pre_r': self.env.get_tp_pre_add_r(self.t_ep - 1, agent_id),
+                        'agent_active': True,
+                        'agent_done': False,
+                        'timestamp': self.env.sys_time,
+                    })
 
                 self.batch.update_batch('actions', actions, self.t_ep)
-                self.env.register_reward_step(self.t_ep)
-                for user in self.env.Users:
-                    if user.stop_flag is False and user.active_flag is True:
-                        user.update_parameters(self.env.sys_time, self.env.user_alg_name, action=int(actions[0][user.id]), t_ep=self.t_ep)
-                        self.env.register_step_queries(self.t_ep, user)
-                        self.env.schedule_user_stop_if_due(user)
-                        self.env.queries_num += len(user.cur_query_list)
                 self.t_ep += 1
 
-
-            elif (
-                self.t_ep < self.t_ep_max
-                and self.env.sys_time % update_time == 0
-                and not self.env.stopflag
-            ):
-
-                obs = self.env.get_obs()
-                state = self.env.get_state()
-                avail_actions = self.env.get_avail_actions()
-                self.batch.update_batch('state', state, self.t_ep)
-                self.batch.update_batch('obs', obs, self.t_ep)
-                self.batch.update_batch('avail_actions', avail_actions, self.t_ep)
-                actions = self.mac.select_actions(self.batch, t_ep=self.t_ep, t_env=self.t_env, test_mode=test_mode)
-
-                #############################
-                # 收集数据 - 在动作选择后
-                obs_numpy = obs.numpy() if hasattr(obs, 'numpy') else obs
-                actions_numpy = actions.numpy() if hasattr(actions, 'numpy') else actions
-                
-                for user_id in range(self.env.max_user_num):
-                    if self.env.Users[user_id].active_flag:
-                        data = {
-                            'episode': self.current_episode,
-                            'step': self.t_ep,
-                            'agent_id': user_id,
-                            'obs': obs_numpy[user_id].tolist(),
-                            'agent_action': int(actions_numpy[0][user_id]),
-                            'pre_r': float(
-                                self.env.get_tp_pre_add_r(self.t_ep - 1, user_id)
-                                if self.t_ep > 0 else 0.0
-                            ),
-                            'agent_active': True,
-                            'agent_done': False,
-                            'timestamp': self.env.sys_time,
-                            'agent_reward': 0.0,  # 稍后更新
-                            'reward': 0.0  # 稍后更新
-                        }
-                        self.current_episode_data.append(data)
-                ###########################
-
-                self.batch.update_batch('actions', actions, self.t_ep)
-                self.env.register_reward_step(self.t_ep)
-                for user in self.env.Users:
-                    if user.stop_flag is False and user.active_flag is True:
-                        user.update_parameters(self.env.sys_time, self.env.user_alg_name, action=actions[0][user.id], t_ep=self.t_ep)
-                        self.env.register_step_queries(self.t_ep, user)
-                        self.env.schedule_user_stop_if_due(user)
-                        self.env.queries_num += len(user.cur_query_list)
-                self.t_ep += 1
-
-
-            if self.env.stopflag and not terminal_marked and self.t_ep > 0:
-                self.batch.update_batch('terminated', 1, self.t_ep-1)
-                terminal_marked = True
             self.env.run()
             if self.env.is_drained():
-                for reward_step in range(self.t_ep):
-                    if not self.env.reward_step_is_ready(reward_step):
-                        raise RuntimeError(
-                            f'environment drained before reward timestep {reward_step} was finalized'
-                        )
-
-                last_state = self.env.get_state()
+                self.env.check_finalized_rewards(self.t_ep)
                 last_obs = self.env.get_obs()
-                last_avail_actions = self.env.get_avail_actions()
-                self.batch.update_batch('state', last_state, self.t_ep)
+                self.batch.update_batch('state', self.env.get_state(last_obs), self.t_ep)
                 self.batch.update_batch('obs', last_obs, self.t_ep)
-                self.batch.update_batch('avail_actions', last_avail_actions, self.t_ep)
-                last_actions = self.mac.select_actions(self.batch, t_ep=self.t_ep, t_env=self.t_env, test_mode=test_mode)
-                self.batch.update_batch('actions', last_actions, self.t_ep)
+                self.batch.update_batch('avail_actions', self.env.get_avail_actions(), self.t_ep)
+                if self.t_ep > 0:
+                    self.batch.update_batch('terminated', 1, self.t_ep - 1)
+                    t_env = self.t_env + self.t_ep if self.env.use_bs_agent else self.t_env
+                    last_actions = self.mac.select_actions(
+                        self.batch, t_ep=self.t_ep, t_env=t_env, test_mode=test_mode
+                    )
+                    self.batch.update_batch('actions', last_actions, self.t_ep)
                 break
             self.env.sys_time += 1
-        
-        r = self.env.get_all_reward()
-        sum_reward = np.sum(r)
-        for i in range(self.t_ep_max):
-            self.batch.update_batch('reward', r[i], i)
-            r_independent = self.env.get_tp_reward(i)
 
-            ####################
-            # 更新收集的数据中的奖励信息
-            for data in self.current_episode_data:
-                if data['step'] == i:
-                    agent_id = data['agent_id']
-                    data['agent_reward'] = float(r_independent[agent_id])
-                    data['reward'] = float(r[i])
-                    # 更新done标志
-                    user = self.env.Users[agent_id]
-                    user_stop_time = user.gene_time + self.env.user_active_time - update_time
-                    data['agent_done'] = (
-                        i == self.t_ep_max - 1 #or
-                        # self.env.sys_time >= user_stop_time or
-                        # not user.active_flag
-                    )
-            ###################
+        rewards = self.env.get_training_rewards()
+        sum_reward = np.sum(rewards)
+        individual_rewards = [self.env.get_tp_reward(step) for step in range(self.t_ep)]
+        for step in range(self.t_ep):
+            self.batch.update_batch('reward', rewards[step], step)
+        for data in self.current_episode_data:
+            step, agent = data['step'], data['agent_id']
+            data['agent_reward'] = (
+                float(individual_rewards[step][agent]) if agent < self.env.max_user_num else 0.0
+            )
+            data['reward'] = float(rewards[step])
+            data['agent_done'] = step == self.t_ep - 1
 
         if not test_mode:
             self.t_env += self.t_ep

@@ -314,6 +314,8 @@ def test_joint_experience_builder_rejects_zero_initial_action():
 
 def test_environment_waits_for_step_queries_before_reward_is_ready():
     env = object.__new__(Env)
+    env.use_bs_agent = False
+    env._current_reward_step = -1
     env.max_t_ep = 2
     env._expected_queries_by_step = {0: 0, 1: 0}
     env._resolved_queries_by_step = {0: 0, 1: 0}
@@ -410,6 +412,8 @@ def test_expired_query_cleanup_only_scans_newly_expired_bins():
 
 def test_environment_get_obs_calls_user_get_obs_once_per_user():
     env = object.__new__(Env)
+    env.use_bs_agent = False
+    env.n_agent = 2
     env.max_user_num = 2
     env.n_obs = 24
     env.n_action = 16

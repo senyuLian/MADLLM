@@ -28,7 +28,6 @@ from pathlib import Path
 import numpy as np
 
 from AR_env.AR_env_rl import Env
-from AR_env.User import update_time
 from plm_special.data.exp_pool import ExperiencePool
 from rw_config import get_config
 
@@ -65,121 +64,65 @@ def replay_episode(config, episode_id, entries, verify=True):
             )
         expected_reward[step] = reward
 
-    init_actions = [int(value) for value in config['AR_env_config']['init_actions']]
     env = Env(copy.deepcopy(config))
-    max_t_ep = env.max_t_ep
     pre_r_values = {}
     seen = set()
-
-    def apply_decisions(t_ep, stage_branch):
-        obs = env.get_obs().numpy() if verify else None
-        actions = np.zeros(env.max_user_num, dtype=np.int64)
-        active_users = [
-            user for user in env.Users if user.active_flag and not user.stop_flag
-        ]
-        for user in active_users:
-            key = (t_ep, user.id)
-            if key not in decision_action:
-                raise ValueError(
-                    f'episode {episode_id} step {t_ep} agent {user.id} is active in '
-                    'the replay but missing from the pool'
-                )
-            action = decision_action[key]
-            if stage_branch and user.id in env.newest_arrive_user:
-                if action != init_actions[user.id]:
-                    raise ValueError(
-                        f'episode {episode_id} step {t_ep} agent {user.id} has '
-                        f'forced action {action}, expected {init_actions[user.id]} '
-                        'from AR_env_config.init_actions'
-                    )
-            if verify:
-                state = expected_state[key]
-                if state.shape != (env.n_obs,):
-                    raise ValueError(
-                        f'episode {episode_id} step {t_ep} agent {user.id} has state '
-                        f'shape {state.shape}, expected ({env.n_obs},)'
-                    )
-                if not np.allclose(obs[user.id], state, rtol=1e-5, atol=1e-5):
-                    max_diff = float(np.max(np.abs(obs[user.id] - state)))
-                    raise ValueError(
-                        f'episode {episode_id} step {t_ep} agent {user.id} '
-                        f'observation mismatch (max abs diff {max_diff:.6g}); '
-                        'check --env-config and whether the pool was collected in '
-                        'this environment configuration'
-                    )
-
-            pre_r = env.get_tp_pre_add_r(t_ep - 1, user.id) if t_ep > 0 else 0.0
-            pre_r_values[(t_ep, user.id)] = float(pre_r)
-            seen.add(key)
-            actions[user.id] = action
-
-        if stage_branch:
-            for user_id in list(env.newest_arrive_user):
-                if (env.sys_time - update_time) in env.stage_time:
-                    env.newest_arrive_user.remove(user_id)
-
-        env.register_reward_step(t_ep)
-        for user in env.Users:
-            if user.stop_flag is False and user.active_flag is True:
-                action = int(actions[user.id])
-                if action < 1 or action >= env.n_action:
-                    raise ValueError(
-                        f'episode {episode_id} step {t_ep} agent {user.id} has '
-                        f'invalid action {action}'
-                    )
-                user.update_parameters(
-                    env.sys_time, env.user_alg_name, action=action, t_ep=t_ep
-                )
-                env.register_step_queries(t_ep, user)
-                env.schedule_user_stop_if_due(user)
-                env.queries_num += len(user.cur_query_list)
-
     t_ep = 0
-    try:
-        while True:
-            env.start()
-            if t_ep >= max_t_ep and not env.can_drain_after_action_horizon():
-                raise RuntimeError(
-                    f'episode {episode_id} reached max_seq_length before all users '
-                    'had a scheduled stop time'
-                )
 
-            for i in range(env.max_user_num):
-                if env.Users[i].active_flag and t_ep < max_t_ep:
-                    env.user_active_flag[t_ep][i] = 1
-
-            is_stage_time = (
-                env.sys_time - update_time in env.stage_time
-                or env.sys_time in env.stage_time
-            )
-            if t_ep < max_t_ep and not env.stopflag and is_stage_time:
-                apply_decisions(t_ep, True)
-                t_ep += 1
-            elif (
-                t_ep < max_t_ep
-                and env.sys_time % update_time == 0
-                and not env.stopflag
-            ):
-                apply_decisions(t_ep, False)
-                t_ep += 1
-
-            env.run()
-            if env.is_drained():
-                break
-            env.sys_time += 1
-
-        if verify:
-            for step, expected in sorted(expected_reward.items()):
-                actual = float(env.get_current_reward(step))
-                if not np.allclose(actual, expected, rtol=1e-5, atol=1e-5):
+    while True:
+        env.start()
+        if env.is_decision_time(t_ep):
+            obs = env.get_obs().numpy() if verify else None
+            actions = np.zeros(env.n_agent, dtype=np.int64)
+            for agent_id in np.flatnonzero(env.get_agent_active_mask()):
+                key = (t_ep, int(agent_id))
+                if key not in decision_action:
                     raise ValueError(
-                        f'episode {episode_id} step {step} reward mismatch: '
-                        f'pool={expected:.6g}, replay={actual:.6g}. '
-                        'Check that --penalty matches the setting used to build '
-                        'the pool and that --env-config matches the collection scene.'
+                        f'episode {episode_id} step {t_ep} agent {agent_id} is active '
+                        'in the replay but missing from the pool'
                     )
-    finally:
-        pass
+                if verify:
+                    state = expected_state[key]
+                    if state.shape != (env.n_obs,):
+                        raise ValueError(
+                            f'episode {episode_id} step {t_ep} agent {agent_id} has state '
+                            f'shape {state.shape}, expected ({env.n_obs},)'
+                        )
+                    if not np.allclose(obs[agent_id], state, rtol=1e-5, atol=1e-5):
+                        max_diff = float(np.max(np.abs(obs[agent_id] - state)))
+                        raise ValueError(
+                            f'episode {episode_id} step {t_ep} agent {agent_id} '
+                            f'observation mismatch (max abs diff {max_diff:.6g}); '
+                            'check --env-config and the environment used to collect the pool'
+                        )
+
+                pre_r_values[key] = env.get_tp_pre_add_r(t_ep - 1, agent_id)
+                actions[agent_id] = decision_action[key]
+                seen.add(key)
+
+            try:
+                env.apply_decision(t_ep, actions)
+            except ValueError as error:
+                raise ValueError(f'episode {episode_id} step {t_ep}: {error}') from error
+            t_ep += 1
+
+        env.run()
+        if env.is_drained():
+            env.check_finalized_rewards(t_ep)
+            break
+        env.sys_time += 1
+
+    if verify:
+        rewards = env.get_training_rewards()
+        for step, expected in sorted(expected_reward.items()):
+            actual = float(rewards[step])
+            if not np.allclose(actual, expected, rtol=1e-5, atol=1e-5):
+                raise ValueError(
+                    f'episode {episode_id} step {step} reward mismatch: '
+                    f'pool={expected:.6g}, replay={actual:.6g}. '
+                    'Check that --penalty matches the setting used to build '
+                    'the pool and that --env-config matches the collection scene.'
+                )
 
     missing = sorted(set(decision_action).difference(seen))
     if missing:

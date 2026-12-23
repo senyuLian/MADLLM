@@ -1,41 +1,57 @@
+from inspect import Parameter, signature
+
 import torch
 import time
 from rw_config import get_config
-from AR_env.User import update_time, ObT
+from AR_env.User import ObT
 import numpy as np
 from plm_special.utils.utils import isolated_random_seed
 from AR_env.AR_env_rl import Env
 
 
-def sample_joint_actions(
-    env,
-    model,
-    observations,
-    target_return,
-    timestep,
-    initial_actions,
-    clear_new_users=False,
-):
-    active_mask = np.asarray([
-        user.active_flag and not user.stop_flag
-        for user in env.Users
-    ], dtype=np.bool_)
-    forced_actions = {
-        user_id: initial_actions[user_id]
-        for user_id in env.newest_arrive_user
-        if active_mask[user_id]
+def _check_hcoma_policy(model, joint):
+    method_name = 'sample_joint' if joint else 'sample'
+    method = getattr(model, method_name, None)
+    parameters = signature(method).parameters if callable(method) else {}
+    if 'avail_actions' not in parameters and not any(
+        parameter.kind == Parameter.VAR_KEYWORD for parameter in parameters.values()
+    ):
+        raise ValueError(
+            f'BS_alg=rl requires a policy with {method_name}(..., avail_actions=...) '
+            'for the base station and user action masks'
+        )
+
+
+def _sample_actions(env, model, args, target_return, timestep):
+    observations = env.get_obs()
+    available = env.get_decision_avail_actions().numpy().astype(bool)
+    active = env.get_agent_active_mask()
+    forced = {
+        int(agent_id): int(available[agent_id].argmax())
+        for agent_id in np.flatnonzero(active & (available.sum(axis=-1) == 1))
     }
-    actions = model.sample_joint(
-        observations,
-        active_mask,
-        target_return,
-        timestep,
-        forced_actions=forced_actions,
-    )
-    if clear_new_users:
-        for user_id in list(env.newest_arrive_user):
-            if (env.sys_time - update_time) in env.stage_time:
-                env.newest_arrive_user.remove(user_id)
+
+    if getattr(args, 'joint', False) and active.any():
+        kwargs = {'forced_actions': forced}
+        if env.use_bs_agent:
+            kwargs['avail_actions'] = available
+        return model.sample_joint(observations, active, target_return, timestep, **kwargs)
+
+    actions = [0] * env.n_agent
+    for agent_id in np.flatnonzero(active):
+        agent_id = int(agent_id)
+        pre_r = env.get_tp_pre_add_r(timestep - 1, agent_id)
+        if getattr(args, 'ablate_pre_r', False):
+            pre_r = args.pre_r_constant
+        obs = observations[agent_id].float().unsqueeze(0).unsqueeze(0)
+        kwargs = {}
+        if agent_id in forced:
+            kwargs['forced_action'] = forced[agent_id]
+        if env.use_bs_agent:
+            kwargs['avail_actions'] = available[agent_id]
+        actions[agent_id] = model.sample(
+            agent_id, pre_r, obs, target_return, timestep, **kwargs
+        )
     return actions
 
 
@@ -95,8 +111,10 @@ def _run_episode(runner, model, args, target_return, process_reward_fn=None, com
         process_reward_fn = lambda x: x
     env = runner.env
     config = runner.config
-    t_ep_max = runner.t_ep_max
     t_ep = runner.t_ep
+
+    if env.use_bs_agent:
+        _check_hcoma_policy(model, getattr(args, 'joint', False))
 
     was_training = getattr(model, 'training', None)
     model.clear_dq()
@@ -117,136 +135,19 @@ def _run_episode(runner, model, args, target_return, process_reward_fn=None, com
                     episodes_return += reward
                     episodes_len += 1
 
-            actions = np.zeros((1, env.max_user_num))  # 形状为(1, n_agents)
-
             while True:
                 env.start()
-                if (
-                    t_ep >= t_ep_max
-                    and not env.can_drain_after_action_horizon()
-                ):
-                    raise RuntimeError(
-                        'max_seq_length reached before all users had a scheduled stop time'
-                    )
-
-                if env.sys_time % update_time == 0:
+                if env.is_decision_time(t_ep):
                     consume_ready_rewards()
-
-                for i in range(env.max_user_num):
-                    if env.Users[i].active_flag and t_ep < t_ep_max:
-                        env.user_active_flag[t_ep][i] = 1
-
-                is_stage_time = (
-                    env.sys_time - update_time in env.stage_time
-                    or env.sys_time in env.stage_time
-                )
-                if (
-                    t_ep < t_ep_max
-                    and not env.stopflag
-                    and is_stage_time
-                ):
-                    obs = env.get_obs()
-                    if getattr(args, 'joint', False):
-                        actions[0] = sample_joint_actions(
-                            env,
-                            model,
-                            obs,
-                            target_return,
-                            t_ep,
-                            config['AR_env_config']['init_actions'],
-                            clear_new_users=True,
-                        )
-                    else:
-                        for user_id in range(env.max_user_num):
-                            user = env.Users[user_id]
-                            if user_id in env.newest_arrive_user:
-                                continue
-                            if not user.active_flag or user.stop_flag:
-                                continue
-                            user_obs = obs[user_id].float().unsqueeze(0).unsqueeze(0)
-                            pre_r = env.get_tp_pre_add_r(t_ep - 1, user_id) if t_ep > 0 else 0
-                            if getattr(args, 'ablate_pre_r', False):
-                                pre_r = args.pre_r_constant
-                            user_action = model.sample(user_id, pre_r, user_obs, target_return, t_ep)
-                            actions[0][user_id] = user_action
-                        for user_id in list(env.newest_arrive_user):
-                            initial_action = config['AR_env_config']['init_actions'][user_id]
-                            pre_r = env.get_tp_pre_add_r(t_ep - 1, user_id) if t_ep > 0 else 0
-                            if getattr(args, 'ablate_pre_r', False):
-                                pre_r = args.pre_r_constant
-                            user_obs = obs[user_id].float().unsqueeze(0).unsqueeze(0)
-                            actions[0][user_id] = model.sample(
-                                user_id,
-                                pre_r,
-                                user_obs,
-                                target_return,
-                                t_ep,
-                                forced_action=initial_action,
-                            )
-                            if (env.sys_time - update_time) in env.stage_time:
-                                env.newest_arrive_user.remove(user_id)
-
-                    env.register_reward_step(t_ep)
-                    for user in env.Users:  # 更新用户对象
-                        if user.stop_flag is False and user.active_flag is True:
-                            user.update_parameters(
-                                env.sys_time, env.user_alg_name,
-                                action=int(actions[0][user.id]), t_ep=t_ep,
-                            )
-                            env.register_step_queries(t_ep, user)
-                            env.schedule_user_stop_if_due(user)
-                            env.queries_num += len(user.cur_query_list)
-                    t_ep += 1
-                    runner.t_ep = t_ep
-
-                elif (
-                    t_ep < t_ep_max
-                    and env.sys_time % update_time == 0
-                    and not env.stopflag
-                ):
-                    obs = env.get_obs()
-                    if getattr(args, 'joint', False):
-                        actions[0] = sample_joint_actions(
-                            env,
-                            model,
-                            obs,
-                            target_return,
-                            t_ep,
-                            config['AR_env_config']['init_actions'],
-                        )
-                    else:
-                        for user_id in range(env.max_user_num):
-                            user = env.Users[user_id]
-                            if user_id in env.newest_arrive_user:
-                                continue
-                            if not user.active_flag or user.stop_flag:
-                                continue
-                            user_obs = obs[user_id].float().unsqueeze(0).unsqueeze(0)
-                            pre_r = env.get_tp_pre_add_r(t_ep - 1, user_id) if t_ep > 0 else 0
-                            if getattr(args, 'ablate_pre_r', False):
-                                pre_r = args.pre_r_constant
-                            user_action = model.sample(user_id, pre_r, user_obs, target_return, t_ep)
-                            actions[0][user_id] = user_action
-                    env.register_reward_step(t_ep)
-                    for user in env.Users:
-                        if user.stop_flag is False and user.active_flag is True:
-                            user.update_parameters(
-                                env.sys_time, env.user_alg_name,
-                                action=int(actions[0][user.id]), t_ep=t_ep,
-                            )
-                            env.register_step_queries(t_ep, user)
-                            env.schedule_user_stop_if_due(user)
-                            env.queries_num += len(user.cur_query_list)
+                    actions = _sample_actions(env, model, args, target_return, t_ep)
+                    env.apply_decision(t_ep, actions)
                     t_ep += 1
                     runner.t_ep = t_ep
 
                 env.run()
                 if env.is_drained():
+                    env.check_finalized_rewards(t_ep)
                     consume_ready_rewards()
-                    if next_reward_step < t_ep:
-                        raise RuntimeError(
-                            f'environment drained before reward timestep {next_reward_step} was finalized'
-                        )
                     break
                 env.sys_time += 1
 

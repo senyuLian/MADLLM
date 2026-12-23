@@ -1,3 +1,5 @@
+"""AR/MEC simulation aligned with COMA-AR-5-FINAL (56d4db0)."""
+
 from .User import User, ObT, update_time
 from .BaseStation import BaseStation, Batch
 import numpy as np
@@ -17,6 +19,7 @@ class Env(object):
 
         self.Users = []  # 用户列表
         self.User_num = 0  # 活跃用户数量
+        self.init_actions = config['AR_env_config'].get('init_actions', ())
         self.max_user_num = config['AR_env_config']['max_user_num']  # 最大用户数量
         self.user_active_flag = np.zeros([self.max_t_ep, self.max_user_num])
 
@@ -28,13 +31,23 @@ class Env(object):
         self.n_action = config['agent_config']['n_action']
         self.n_obs = config['agent_config']['n_obs']
 
+        # 基站作为一个异构智能体加入: 用户下标 0..max_user_num-1, 基站下标 max_user_num
+        # 原 COMA 训练方式 (BS_alg='new_heur_inter') 下不启用基站智能体, agent 数量仍为 max_user_num
+        self.use_bs_agent = (self.bs_alg_name == 'rl')
+        self.bs_agent_id = self.max_user_num
+        self.n_agent = self.max_user_num + 1 if self.use_bs_agent else self.max_user_num
+        self.last_bs_action = 0  # 基站上一步动作, 0 为 noop, 1..14 为 (size_log, model)
+        self.bs_schedule_config = None  # 基站当前生效的调度配置 (size_log, model), None 表示 noop
+
         self.Qos_memory = []  # 保存请求的用户以及QoS
         self.User_Qos_memory = []  # 保存用户角度的请求
         self._expected_queries_by_step = defaultdict(int)
         self._resolved_queries_by_step = defaultdict(int)
         self._registered_reward_steps = set()
         self._registered_query_ids = set()
-        self._cleaned_bin_count = 0  # 已清理过超时请求的直方图桶数量（避免每步重复扫描旧桶）
+        self._cleaned_bin_count = 0
+        self._current_reward_step = -1
+        self._qos_by_dispatch_step = defaultdict(dict)
         self.queries_num = 0  # 系统在时间段内处理的请求数量
         self.Batches = []  # 记录系统的batch选择
 
@@ -54,7 +67,6 @@ class Env(object):
         self.users_band_traces = []
         self.user_alg_name = config['AR_env_config']['user_alg']
         self.normalize_r_flag = config['RL_config']['normalize_r_flag']
-
         if 'fix' in config['AR_env_config']['user_band_trace']:
             for i in range(self.max_user_num):
                 band = np.array([config['AR_env_config']['fixed_band'][i]])
@@ -67,8 +79,6 @@ class Env(object):
                                                          + config['AR_env_config']['user_band_trace'] + '/band_trace_' + str(int(self.users_band_traces_id[i]))) * 1000)
         for i in range(self.max_user_num):
             self.Users.append(User(i, band_trace=self.users_band_traces[i]))
-
-        
 
     def start(self):
         # 加入新用户
@@ -96,7 +106,7 @@ class Env(object):
         for i in range(len(self.Users)):
             if self.sys_time == self.Users[i].stop_time and self.Users[i].active_flag is True:
                 self.Users[i].stop_flag = True
-            if self.Users[i].stop_flag is True and self.Users[i].real_stop_flag is False: #and self.Users[i].last_query.end_flag is True:
+            if self.Users[i].stop_flag is True and self.Users[i].real_stop_flag is False:
                 self.Users[i].real_stop_flag = True
                 self.Users[i].deactivate()
                 self.User_num -= 1
@@ -136,10 +146,81 @@ class Env(object):
                 self._record_query_qos(query_temp)
         self._cleaned_bin_count = cleanup_limit
 
+    def _is_stage_time(self):
+        return self.sys_time in self.stage_time or self.sys_time - update_time in self.stage_time
+
+    def is_decision_time(self, step):
+        if step >= self.max_t_ep:
+            if not self.can_drain_after_action_horizon():
+                raise RuntimeError(
+                    'max_seq_length reached before all users had a scheduled stop time'
+                )
+            return False
+        return not self.stopflag and (self._is_stage_time() or self.sys_time % update_time == 0)
+
+    def get_agent_active_mask(self):
+        active = [user.active_flag and not user.stop_flag for user in self.Users]
+        if self.use_bs_agent:
+            active.append(True)
+        return np.asarray(active, dtype=bool)
+
+    def get_decision_avail_actions(self):
+        available = self.get_avail_actions()
+        if self._is_stage_time():
+            for user_id in self.newest_arrive_user:
+                if not self.Users[user_id].active_flag:
+                    continue
+                action = self.init_actions[user_id]
+                if not 0 <= action < self.n_action or not available[user_id, action]:
+                    raise ValueError(f'invalid initial action {action} for user {user_id}')
+                available[user_id].zero_()
+                available[user_id, action] = 1
+        return available
+
+    def apply_decision(self, step, actions):
+        actions = np.asarray(actions)
+        if (
+            actions.shape != (self.n_agent,)
+            or actions.dtype.kind not in 'iuf'
+            or not np.isfinite(actions).all()
+            or np.any(actions != np.floor(actions))
+            or np.any((actions < 0) | (actions >= self.n_action))
+        ):
+            raise ValueError(f'expected {self.n_agent} integer actions in [0, {self.n_action})')
+        actions = actions.astype(np.int64, copy=False)
+        available = self.get_decision_avail_actions()
+        if not np.asarray(available)[np.arange(self.n_agent), actions].all():
+            raise ValueError(f'unavailable action at decision step {step}: {actions.tolist()}')
+
+        if self._is_stage_time():
+            for user_id in list(self.newest_arrive_user):
+                user = self.Users[user_id]
+                if not user.active_flag or self.sys_time >= user.gene_time + update_time:
+                    self.newest_arrive_user.remove(user_id)
+
+        self.register_reward_step(step)
+        for user in self.Users:
+            if user.active_flag and not user.stop_flag:
+                self.user_active_flag[step, user.id] = 1
+                user.update_parameters(
+                    self.sys_time, self.user_alg_name, action=int(actions[user.id]), t_ep=step
+                )
+                self.register_step_queries(step, user)
+                self.schedule_user_stop_if_due(user)
+                self.queries_num += len(user.cur_query_list)
+        if self.use_bs_agent:
+            self.apply_bs_action(int(actions[self.bs_agent_id]))
+
+    def check_finalized_rewards(self, decision_steps):
+        for step in range(decision_steps):
+            if not self.reward_step_is_ready(step):
+                raise RuntimeError(f'environment drained before reward timestep {step} was finalized')
+
     def register_reward_step(self, t_ep):
         if not 0 <= t_ep < self.max_t_ep:
             raise ValueError(f'timestep must be in [0, {self.max_t_ep}), got {t_ep}')
         self._registered_reward_steps.add(t_ep)
+        self._current_reward_step = max(self._current_reward_step, t_ep)
 
     def register_step_queries(self, t_ep, user):
         self.register_reward_step(t_ep)
@@ -158,7 +239,19 @@ class Env(object):
             and self._resolved_queries_by_step[t_ep] >= self._expected_queries_by_step[t_ep]
         )
 
+    def get_training_rewards(self):
+        if self.use_bs_agent:
+            return self.get_hcoma_training_reward()
+        return self.get_all_reward()
+
     def get_ready_rewards(self, first_step, before_step):
+        """Read feedback at a decision boundary or after the environment drains."""
+        if self.use_bs_agent:
+            # Each earlier dispatch interval is now closed. Final-tail dispatches
+            # belong to the last action and are consumed only after draining.
+            values = self.get_hcoma_training_reward()[first_step:before_step].tolist()
+            return before_step, values
+
         rewards = []
         while first_step < before_step and self.reward_step_is_ready(first_step):
             rewards.append(self.get_current_reward(first_step))
@@ -202,12 +295,24 @@ class Env(object):
         ])
         if query.t_ep >= 0:
             self._resolved_queries_by_step[query.t_ep] += 1
+            if self.use_bs_agent and self._current_reward_step >= 0 and query.User_QoS != 0:
+                by_generation = self._qos_by_dispatch_step[self._current_reward_step]
+                if query.t_ep not in by_generation:
+                    by_generation[query.t_ep] = np.zeros(self.max_user_num)
+                by_generation[query.t_ep][query.user_id] += query.User_QoS
 
     def run(self):
         step_flag = -1
         # 更新所有gpu的状态
         for gpu in self.BaseStation.gpu_cluster:
             gpu.update(self.sys_time)
+        # RL 基站模式: 当前生效配置在 GPU 空闲时持续自动配置下一批,
+        # 这样 1s 决策周期内可以连续处理多个 batch, 不会因等待下一次决策而空转
+        if self.bs_alg_name == 'rl' and self.bs_schedule_config is not None:
+            for gpu in self.BaseStation.gpu_cluster:
+                if gpu.busy_flag is False and gpu.batch_flag is False:
+                    self._schedule_bs_batch(gpu, size_log=self.bs_schedule_config[0],
+                                            model=self.bs_schedule_config[1])
         # 如果有空闲的gpu，并且该gpu还未进行决策，则在系统进行一次step操作
         for gpu in self.BaseStation.gpu_cluster:
             if gpu.busy_flag is False and gpu.batch_flag is False:
@@ -287,7 +392,59 @@ class Env(object):
         if step_flag >= 0:
             if self.bs_alg_name == 'new_heur_inter':
                 self.choose_action_NewHeuristic(step_flag, 0.4, 0.8)
+        # RL 基站模式下 stopflag 后不再有决策步, 自动安排剩余请求的 drain batch
+        if self.bs_alg_name == 'rl' and self.stopflag is True:
+            for gpu in self.BaseStation.gpu_cluster:
+                if gpu.busy_flag is False and gpu.batch_flag is False:
+                    remain = self.BaseStation.Histogram.compute()
+                    if remain > 0:
+                        self._schedule_bs_batch(gpu, size_log=self._drain_size_log(remain),
+                                                model=self._last_bs_model())
         self.realstopflag = self.is_drained()
+
+    def _bs_action_to_config(self, action):
+        """将基站动作解码为 (size_log, model), 非法/空闲动作返回 None """
+        if action is None or action <= 0 or action >= 15:
+            return None
+        k = int(action) - 1
+        return k // 2, k % 2  # size_log 0..6, model 0/1
+
+    def _last_bs_model(self):
+        cfg = self._bs_action_to_config(self.last_bs_action)
+        return cfg[1] if cfg is not None else 0
+
+    @staticmethod
+    def _drain_size_log(remain):
+        return min(6, int(np.log2(max(int(remain), 1))) + 1)
+
+    def _schedule_bs_batch(self, gpu, size_log, model):
+        gpu.batch_flag = True
+        gpu.batch = Batch(size_log=size_log, model=model, gpu_type=1,
+                          throughputlist=self.throughput, gpu_process_up=self.gpu_process_up)
+
+    def apply_bs_action(self, action):
+        """基站在决策时刻执行的动作 (由 runner 在 env.run() 前调用)
+
+        动作 0 表示 noop, 关闭自动调度并取消尚未启动的待执行 batch;
+        动作 1..14 表示设置当前生效的 (size_log, model) 调度配置,
+        GPU 空闲时会按该配置自动连续启动新的 batch, 直到基站下次改变动作。
+        """
+        action = int(action)
+        self.last_bs_action = action if 0 <= action < 15 else 0
+        if self.bs_alg_name != 'rl':
+            return
+        cfg = self._bs_action_to_config(action)
+        self.bs_schedule_config = cfg
+        if cfg is None:
+            # noop: 取消尚未启动的配置, 正在处理的 batch 不受影响
+            for gpu in self.BaseStation.gpu_cluster:
+                if gpu.busy_flag is False:
+                    gpu.batch_flag = False
+                    gpu.batch = None
+            return
+        for gpu in self.BaseStation.gpu_cluster:
+            if gpu.busy_flag is False:
+                self._schedule_bs_batch(gpu, size_log=cfg[0], model=cfg[1])
 
     def choose_action_NewHeuristic(self, gpu_id, a=0.5, k=0.5):
         param = []
@@ -355,6 +512,8 @@ class Env(object):
 
     def estimate_arrival_rate(self, delta_t):
         query_num = 0
+        if len(self.query_arrival_time_list) == 0:
+            return 0.0
         if 0 < self.sys_time < delta_t:
             query_num = len(self.query_arrival_time_list)
         elif self.sys_time >= delta_t:
@@ -367,7 +526,7 @@ class Env(object):
                     break
         return query_num / delta_t * 1000
 
-    def get_state(self):
+    def get_state(self, obs=None):
         user_qos = np.zeros(self.max_user_num)
         for qos in self.User_Qos_memory:
             if np.max([time for time in self.real_stage_time if time <= self.sys_time]) <= qos[3] <= self.sys_time:
@@ -376,19 +535,61 @@ class Env(object):
             user_qos[i] /= self.user_active_time * 60 * ObT
         user_esti_band = []  # estimated user bandwidth
         for user in self.Users:
-            estimate_band = user.estimate_band()
-            user_esti_band.append((estimate_band - self.min_band) / (self.max_band - self.min_band) if estimate_band > 0 else 0)  # normalize
+            user_esti_band.append((user.estimate_band() - self.min_band) / (self.max_band - self.min_band)) if user.estimate_band() > 0 else user_esti_band.append(0)  # normalize
         user_esti_band = np.array(user_esti_band)
 
-        users_obs = self.get_obs().numpy().flatten()
+        if obs is None:
+            obs = self.get_obs()
 
         state = np.append(user_qos, user_esti_band)
-        state = np.append(state, users_obs)
+        state = np.append(state, obs.numpy().ravel())
         state = th.from_numpy(state)
         return state
 
+    def get_bs_obs(self):
+        """基站智能体的 24 维观测 """
+        obs = np.zeros(self.n_obs)
+        # [0:16] 上一步基站动作 one-hot
+        last_action = int(np.clip(self.last_bs_action, 0, self.n_action - 1))
+        obs[last_action] = 1.0
+
+        hist_count = self.BaseStation.Histogram.compute()
+        obs[16] = np.clip(hist_count / 64.0, 0.0, 1.0)
+        obs[17] = np.clip(self.estimate_arrival_rate(2000) / 300.0, 0.0, 1.0)
+
+        # [18] 队列中最早请求的截止期余量 (越小越紧急)
+        min_slack = None
+        for query_bin in self.BaseStation.Histogram.query_bins:
+            for query in query_bin:
+                slack = query.geneTime + query.hardddl - self.sys_time
+                if min_slack is None or slack < min_slack:
+                    min_slack = slack
+        obs[18] = 1.0 if min_slack is None else np.clip(min_slack / 2000.0, 0.0, 1.0)
+
+        gpu = self.BaseStation.gpu_cluster[0]
+        if gpu.busy_flag:
+            obs[19] = 1.0
+            obs[20] = np.clip((gpu.now_endTime - self.sys_time) / 2000.0, 0.0, 1.0)
+        elif gpu.batch_flag:
+            obs[19] = 0.5  # 已配置 batch, 等待请求数达到 real_size
+            obs[20] = 0.0
+        else:
+            obs[19] = 0.0
+            obs[20] = 0.0
+
+        obs[21] = np.clip(self.User_num / float(self.max_user_num), 0.0, 1.0)
+
+        # [22,23] 最近 1s 内用户 QoS 的均值和标准差 (与公平性奖励对应)
+        recent_qos = np.zeros(self.max_user_num)
+        for qos_info in self.User_Qos_memory:
+            if qos_info[5] >= 0 and self.sys_time - 1000 < qos_info[4] <= self.sys_time:
+                recent_qos[qos_info[0]] += qos_info[1]
+        obs[22] = np.clip(np.mean(recent_qos) / 60.0, 0.0, 1.0)
+        obs[23] = np.clip(np.std(recent_qos) / 60.0, 0.0, 1.0)
+        return obs
+
     def get_obs(self):
-        user_obs = np.zeros([self.max_user_num, self.n_obs])
+        user_obs = np.zeros([self.n_agent, self.n_obs])
         for i in range(self.max_user_num):
             # 每个用户只调用一次 get_obs（原实现会重复调用 10 次以上，每次都重新遍历请求列表）
             obs = self.Users[i].get_obs(self.sys_time, delta_t=1000)
@@ -403,18 +604,23 @@ class Env(object):
             user_obs[i][6: 6 + self.n_action] = action_one_hot
             user_obs[i][6 + self.n_action] = (obs[7] - self.min_band) / (self.max_band - self.min_band) if obs[7] != 0 else 0
             user_obs[i][6 + self.n_action + 1] = (obs[8] - self.min_band) / (self.max_band - self.min_band) if obs[8] != 0 else 0
-        user_obs = th.from_numpy(user_obs)
-        return user_obs ############
 
-
+        if self.use_bs_agent:
+            user_obs[self.bs_agent_id] = self.get_bs_obs()
+        return th.from_numpy(user_obs)
 
     def get_avail_actions(self):
-        user_avail_actions = np.zeros([self.max_user_num, self.n_action])
+        user_avail_actions = np.zeros([self.n_agent, self.n_action])
         for i in range(self.max_user_num):
             user_avail_actions[i] = np.append(np.ones(1), np.zeros(self.n_action-1))
         for i in range(self.max_user_num):
             if self.Users[i].stop_flag is False and self.Users[i].active_flag is True:
                 user_avail_actions[i] = np.append(np.zeros(1), np.ones(self.n_action-1))
+        # 基站: 0=noop 与 1..14 配置动作均可用 (配置可预设在 GPU 忙时, 待其空闲自动生效); 15 填充不可用
+        if self.use_bs_agent:
+            bs_avail = np.zeros(self.n_action)
+            bs_avail[0:15] = 1.0
+            user_avail_actions[self.bs_agent_id] = bs_avail
         user_avail_actions = th.from_numpy(user_avail_actions)
         return user_avail_actions
 
@@ -426,18 +632,30 @@ class Env(object):
         r = np.zeros(self.max_t_ep)
         for i in range(self.max_t_ep):
             active_mask = self.user_active_flag[i].astype(bool)
-            active_qos = users_t_qos[i][active_mask]
-            if active_qos.size == 0:
-                continue
-            r1 = np.sum(active_qos) if not self.normalize_r_flag else np.mean(active_qos)
-            r2 = np.std(active_qos) if active_qos.size > 1 else 0
-            r[i] = r1 - self.penalty * r2
+            r[i] = self._team_reward(users_t_qos[i][active_mask])
         return r
+
+    def get_hcoma_training_reward(self):
+        """按实际调度步发放各请求生成组的团队奖励增量。"""
+        rewards = np.zeros(self.max_t_ep)
+        cohort_qos = np.zeros((self.max_t_ep, self.max_user_num))
+        active_users = self.user_active_flag.astype(bool)
+        for dispatch_step in sorted(self._qos_by_dispatch_step):
+            for generation_step, qos in self._qos_by_dispatch_step[dispatch_step].items():
+                active = active_users[generation_step]
+                before = cohort_qos[generation_step, active]
+                after = before + qos[active]
+                rewards[dispatch_step] += self._team_reward(after) - self._team_reward(before)
+                cohort_qos[generation_step, active] = after
+        return rewards
+
+    def _team_reward(self, active_qos):
+        if active_qos.size == 0:
+            return 0.0
+        total = np.mean(active_qos) if self.normalize_r_flag else np.sum(active_qos)
+        return total - self.penalty * np.std(active_qos)
     
     def get_all_reward_at_step(self, t_ep):
-        """
-        返回某个时间步 t_ep 的全局 reward(根据 get_all_reward() 计算)
-        """
         return self.get_current_reward(t_ep)
 
     # 获取指定 step 产生请求的每个用户reward
@@ -475,7 +693,6 @@ class Env(object):
         current_reward = r1 - self.penalty * r2
         return current_reward
 
-    # pre_r
     def get_tp_pre_add_r(self, t_ep, id):
         """Return the prefix score of queries already recorded for ``t_ep``.
 
@@ -488,9 +705,9 @@ class Env(object):
         """
         if t_ep < 0:
             return 0.0
-        if not 0 <= id < self.max_user_num:
+        if not 0 <= id < self.n_agent:
             raise ValueError(
-                f'agent id must be in [0, {self.max_user_num - 1}], got {id}'
+                f'agent id must be in [0, {self.n_agent - 1}], got {id}'
             )
 
         # 获取当前时间步已记录的各用户QoS
@@ -522,4 +739,12 @@ class Env(object):
         user_queries_process = user_queries_process_new
 
         return user_queries_process
-    
+
+    def get_user_active_status(self):
+        """返回当前时刻各用户的活跃状态列表"""
+        active_status = []
+        for user in self.Users:
+            # 判断用户是否活跃：已激活且未真正停止
+            is_active = user.active_flag and not user.real_stop_flag
+            active_status.append(is_active)
+        return active_status

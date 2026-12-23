@@ -106,7 +106,7 @@ def test_action_head_accepts_model_parallel_output():
 
 def test_pre_r_uses_recorded_queries_without_waiting_for_step_ready():
     env = object.__new__(Env)
-    env.max_user_num = 3
+    env.max_user_num = env.n_agent = 3
     env.penalty = 0.5
     # Step 4 has two recorded queries; readiness bookkeeping is intentionally
     # absent, matching the moment before the whole step has resolved.
