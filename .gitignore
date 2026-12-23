@@ -26,6 +26,8 @@ dist/
 Thumbs.db
 
 # Runtime outputs and local datasets
+result/
+logs/
 AR_MALLM/data/
 AR_MALLM/res/
 AR_MALLM/figs/

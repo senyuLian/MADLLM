@@ -1,7 +1,14 @@
+from types import SimpleNamespace
+
+import numpy as np
 import pytest
 import torch
 
+from AR_env.AR_env_rl import Env
+from plm_special.data.exp_pool import ExperiencePool
+from plm_special.evaluate import _run_episode
 from plm_special.models.rl_policy import OfflineRLPolicy
+from rebuild_pre_r import replay_episode
 
 
 def test_pre_rs_can_be_disabled_without_changing_dataset():
@@ -95,3 +102,108 @@ def test_action_head_accepts_model_parallel_output():
         forced_action=1,
     )
     assert action == 1
+
+
+def test_pre_r_uses_recorded_queries_without_waiting_for_step_ready():
+    env = object.__new__(Env)
+    env.max_user_num = 3
+    env.penalty = 0.5
+    # Step 4 has two recorded queries; readiness bookkeeping is intentionally
+    # absent, matching the moment before the whole step has resolved.
+    env.User_Qos_memory = [
+        [0, 2.0, 0, 0, 100, 4],
+        [1, 4.0, 1, 0, 100, 4],
+        [2, 6.0, 2, 0, 100, 3],
+    ]
+
+    assert env.get_tp_pre_add_r(-1, 0) == 0.0
+    assert env.get_tp_pre_add_r(4, 0) == pytest.approx(2.0)
+    assert env.get_tp_pre_add_r(4, 1) == pytest.approx(2.5)
+    assert env.get_tp_pre_add_r(3, 2) == pytest.approx(2.0 - 0.5 * np.sqrt(8.0))
+
+
+def test_rebuild_pre_r_replay_matches_online_rollout():
+    import copy
+
+    from rw_config import get_config
+
+    config = copy.deepcopy(get_config('config.json'))
+    config['env_config']['n_agent'] = 2
+    config['AR_env_config'].update({
+        'max_user_num': 2,
+        'user_arrive_time': [0, 1000],
+        'fixed_band': [60000, 60000],
+        'user_active_time': 4,
+        'penalty': 0.0,
+    })
+    config['RL_config']['max_seq_length'] = 6
+
+    class Runner:
+        def __init__(self, runtime_config):
+            self.config = runtime_config
+            self.t_env = 0
+            self.t_ep = 0
+            self.t_ep_max = runtime_config['RL_config']['max_seq_length']
+            self.env = Env(runtime_config)
+
+    trace = []
+
+    class RecordingPolicy:
+        training = False
+
+        def clear_dq(self):
+            pass
+
+        def eval(self):
+            return self
+
+        def sample(self, agent_id, pre_r, state, target_return, timestep, forced_action=None):
+            action = forced_action if forced_action is not None else 1
+            trace.append((
+                int(timestep),
+                int(agent_id),
+                state.detach().numpy().reshape(-1).copy(),
+                int(action),
+                float(pre_r),
+            ))
+            return action
+
+    runner = Runner(config)
+    _run_episode(
+        runner,
+        RecordingPolicy(),
+        SimpleNamespace(seed=1, gamma=1.0, joint=False, ablate_pre_r=False),
+        target_return=0.0355,
+    )
+
+    steps = sorted({item[0] for item in trace})
+    rewards = {step: float(runner.env.get_current_reward(step)) for step in steps}
+    pool = ExperiencePool()
+    ordered = sorted(trace)
+    for timestep, agent_id, state, action, _ in ordered:
+        pool.add(
+            agent_id=agent_id,
+            pre_r=999.0,
+            state=state,
+            action=action,
+            reward=rewards[timestep],
+            agent_active=True,
+            done=timestep == steps[-1],
+            episode_id=0,
+            timestep=timestep,
+        )
+
+    entries = [
+        (
+            index,
+            int(pool.timesteps[index]),
+            int(pool.agent_ids[index]),
+            int(pool.actions[index]),
+            pool.states[index],
+            pool.rewards[index],
+        )
+        for index in range(len(pool))
+    ]
+    rebuilt = dict(replay_episode(config, 0, entries, verify=True))
+    for index, item in enumerate(ordered):
+        assert rebuilt[index] == pytest.approx(item[4], abs=1e-12)

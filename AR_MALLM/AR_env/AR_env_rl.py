@@ -477,26 +477,33 @@ class Env(object):
 
     # pre_r
     def get_tp_pre_add_r(self, t_ep, id):
-        if t_ep < 0 or not self.reward_step_is_ready(t_ep):
-            return 0.0
+        """Return the prefix score of queries already recorded for ``t_ep``.
 
-        # 获取当前时间步各用户的QoS
+        This is evaluated causally at decision time: only QoS records that
+        have been recorded by that moment contribute, even when other queries
+        from the same environment step have not finished yet. Waiting for the
+        whole step to become ready would silently turn most online ``pre_r``
+        inputs into 0 and no longer match the offline reconstruction used to
+        build the training pool.
+        """
+        if t_ep < 0:
+            return 0.0
+        if not 0 <= id < self.max_user_num:
+            raise ValueError(
+                f'agent id must be in [0, {self.max_user_num - 1}], got {id}'
+            )
+
+        # 获取当前时间步已记录的各用户QoS
         users_current_qos = np.zeros(self.max_user_num)
-        r_pre = np.zeros(self.max_user_num)
-        
-        # 只计算在当前时间步结束的请求
+
+        # 只计算该时间步已记录的请求
         for qos_info in self.User_Qos_memory:
             if qos_info[5] == t_ep:  # 只取当前时间步的QoS记录
                 users_current_qos[qos_info[0]] += qos_info[1]
-        r = np.zeros(self.max_user_num)
-        for i in range(self.max_user_num):
-            r[i] = users_current_qos[i]
-        
-        for i in range(self.max_user_num):
-            r2 = np.std(r[0:i+1]) if len(r[0:i+1]) > 1 else 0
-            r_pre[i] = sum(r[0:i+1])/(i+1) - self.penalty * r2  
 
-        return r_pre[id]
+        prefix = users_current_qos[:id + 1]
+        std = np.std(prefix) if prefix.size > 1 else 0.0
+        return float(prefix.mean() - self.penalty * std)
 
 
     def batch_divide(self, gpu):
