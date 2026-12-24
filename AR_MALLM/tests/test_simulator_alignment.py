@@ -7,6 +7,7 @@ from config import cfg
 from make_exp_pool import build_experience_pool, build_joint_experience_data
 from plm_special.data.dataset import JointExperienceDataset
 from plm_special.evaluate import Runner
+from plm_special.generalization import make_scenario
 from rebuild_pre_r import replay_episode
 from rw_config import get_config
 
@@ -108,3 +109,42 @@ def test_base_station_keeps_query_rewards_unique_when_draining_a_partial_batch()
     assert env.is_drained()
     recorded_queries = [(record[0], record[2]) for record in env.User_Qos_memory]
     assert len(recorded_queries) == len(set(recorded_queries))
+
+
+def test_departures_do_not_skip_later_clients():
+    config = _short_scene('new_heur_inter')
+    config['AR_env_config'].update(user_active_time=2, sys_active_time=6)
+    config['RL_config']['max_seq_length'] = 6
+    runner = Runner(config)
+    result = runner.evaluate_on_AR_Env(
+        SimpleNamespace(seed=0, gamma=1.0, joint=True), FixedPolicy(), target_return=1.0,
+    )
+    assert runner.env.is_drained()
+    assert result['episodes_len'] == 6
+    np.testing.assert_array_equal(runner.env.user_active_flag.sum(axis=0), [2] * 5)
+
+
+def test_generalization_updates_return_once_per_settled_step():
+    config, mapping = make_scenario(_short_scene('new_heur_inter'), 7, 18, gamma=1.0)
+    runner = Runner(config)
+    settled_at = []
+
+    class RecordingPolicy(FixedPolicy):
+        def sample(self, agent_id, pre_r, obs, target_return, timestep, eval_mapping, forced_action=None):
+            assert eval_mapping is mapping
+            assert pre_r == runner.env.get_tp_pre_add_r(timestep - 1, agent_id)
+            self.calls.append((timestep, target_return))
+            return forced_action or 5
+
+    def process_reward(_reward):
+        settled_at.append(runner.t_ep)
+        return 0.1
+
+    policy = RecordingPolicy()
+    result = runner.evaluate_on_AR_Env(
+        SimpleNamespace(seed=0, gamma=1.0, eval_mapping=mapping), policy, 1.0, process_reward,
+    )
+    assert result['episodes_return'] == pytest.approx(1.8)
+    assert len(policy.calls) == 70 and len(settled_at) == 18
+    for timestep, target in policy.calls:
+        assert target == pytest.approx(1 - 0.05 * sum(step <= timestep for step in settled_at))

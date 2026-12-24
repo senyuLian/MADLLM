@@ -144,13 +144,19 @@ def profile_arguments(path, defaults):
         raise ValueError('the experiment profile must be a JSON object')
 
     cli_only = {'config', 'print_config', 'adapt', 'test'}
-    path_options = {'env_config', 'exp_pool_path', 'model_dir', 'result_dir'}
+    path_options = {'env_config', 'exp_pool_path', 'model_dir', 'result_dir', 'train_snapshot'}
     arguments = []
     for name, value in profile.items():
         if name not in defaults or name in cli_only:
             raise ValueError(f'unknown experiment setting {name!r}')
         option = '--' + name.replace('_', '-')
         if value is None and defaults[name] is None:
+            continue
+        if name in {'eval_clients', 'eval_horizon', 'eval_seeds'}:
+            values = value if isinstance(value, list) else [value]
+            if not values or any(type(item) is not int for item in values):
+                raise ValueError(f'{name} must be an integer or a nonempty list of integers')
+            arguments.extend([option, *(str(item) for item in values)])
             continue
         if name in {'ablate_pre_r', 'bs_agent', 'joint'}:
             if not isinstance(value, bool):

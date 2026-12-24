@@ -1,3 +1,4 @@
+import csv
 import json
 import os
 import pickle
@@ -247,6 +248,83 @@ def _install_tiny_backbone(tmp_path, monkeypatch, n_positions):
     write_json(backbone / 'vocab.json', {'<|endoftext|>': 0, '<pad>': 1})
     (backbone / 'merges.txt').write_text('#version: 0.2\n', encoding='utf-8')
     write_json(backbone / 'tokenizer_config.json', {'pad_token': '<pad>'})
+
+
+def test_frozen_grid_keeps_baseline_and_reuses_one_checkpoint(tmp_path, monkeypatch):
+    import run_plm
+
+    _install_tiny_backbone(tmp_path, monkeypatch, n_positions=64)
+    scene = get_config(cfg._module_dir / 'config.json')
+    scene['AR_env_config'].update(
+        user_arrive_time=[0, 1000, 2000, 3000, 4000], user_active_time=5, sys_active_time=9,
+    )
+    scene['RL_config']['max_seq_length'] = 9
+    scene_path = write_json(tmp_path / 'scene.json', scene)
+    records = [
+        {'episode': 0, 'step': step, 'agent_id': agent, 'obs': [0.0] * 24,
+         'agent_action': 1, 'reward': float(step), 'pre_r': 0.0}
+        for step in range(9) for agent in range(5)
+    ]
+    pool_path = tmp_path / 'pool.pkl'
+    with pool_path.open('wb') as file:
+        pickle.dump(build_experience_pool(records), file)
+    reference = tmp_path / 'reference'
+    checkpoint = tmp_path / 'run' / 'early_stop_-1_best_model'
+    args = parse_args([
+        '--test', '--device', 'cpu', '--env-config', str(scene_path), '--exp-pool-path', str(pool_path),
+        '--model-dir', str(checkpoint), '--result-dir', str(reference), '--seed', '7',
+        '--plm-size', 'small', '--rank', '2', '--w', '4', '--state-feature-dim', '4', '--penalty', '0',
+    ])
+    policy, _ = run_plm._build_policy(args, _resolve_experiment(args), max_ep_len=8)
+    run_plm.save_model(args, policy, checkpoint)
+    run(args)
+    source = json.loads((reference / 'resolved_eval_config.json').read_text(encoding='utf-8'))
+    write_json(checkpoint.parent / 'resolved_config.json', {**source, 'phase': 'train'})
+
+    profile = write_json(tmp_path / 'grid.json', {
+        'train_snapshot': 'run/resolved_config.json', 'device': 'cpu', 'result_dir': 'grid',
+        'eval_clients': [3, 5, 7], 'eval_horizon': [9, 18], 'eval_seeds': [7, 8],
+    })
+    loads = []
+    load_model = run_plm.load_model
+
+    def record_load(*args, **kwargs):
+        loads.append(args[2])
+        return load_model(*args, **kwargs)
+
+    monkeypatch.setattr(run_plm, 'load_model', record_load)
+    monkeypatch.setattr(run_plm, '_load_dataset', lambda *_: pytest.fail('snapshot should supply the statistics'))
+    run(parse_args(['--test', '--config', str(profile)]))
+    assert loads == [checkpoint]
+    grid = tmp_path / 'grid'
+    baseline = grid / 'clients_5_horizon_9' / 'seed_7'
+    for file in ['user_qos', *[f'{name}_{i}' for i in range(5) for name in ('frame', 'dense')]]:
+        assert (baseline / file).read_bytes() == (reference / file).read_bytes()
+    long_run = grid / 'clients_7_horizon_18' / 'seed_8'
+    snapshot = json.loads((long_run / 'resolved_eval_config.json').read_text(encoding='utf-8'))
+    assert snapshot['model']['timestep_embeddings'] == 9
+    assert snapshot['environment']['env_config'] == {'n_agent': 7, 'n_state': 182}
+    assert snapshot['generalization']['reward_multiplier'] == 0.5
+    metrics = json.loads((long_run / 'evaluation_metrics.json').read_text(encoding='utf-8'))
+    assert metrics['decision_steps'] == 18
+    assert metrics['active_client_seconds'] == 70
+    assert metrics['qos_per_active_client_second'] == pytest.approx(metrics['total_qos'] / 70)
+    assert metrics['mean_team_reward'] == pytest.approx(np.loadtxt(long_run / 'team_rewards').mean())
+    with (grid / 'generalization_summary.csv').open(encoding='utf-8') as file:
+        rows = list(csv.DictReader(file))
+    assert len(rows) == 6 and all(row['seed_count'] == '2' for row in rows)
+    reference_row = next(row for row in rows if (row['clients'], row['horizon']) == ('5', '9'))
+    assert float(reference_row['qos_change_pct']) == 0
+
+
+@pytest.mark.parametrize('arguments', [
+    ['--adapt', '--eval-clients', '3'],
+    ['--test', '--eval-horizon', '0'],
+    ['--test', '--eval-clients', '7', '7'],
+])
+def test_invalid_generalization_requests_are_rejected(arguments):
+    with pytest.raises(SystemExit):
+        parse_args(arguments)
 
 
 def test_profile_trains_and_evaluates_with_matching_snapshots(tmp_path, output_dirs, monkeypatch):

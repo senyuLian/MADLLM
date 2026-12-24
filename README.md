@@ -331,6 +331,37 @@ python run_plm.py --adapt --exp-pool-path artifacts/exp_pools/exp_pool.pkl --plm
 python run_plm.py --test --exp-pool-path artifacts/exp_pools/exp_pool.pkl --plm-type gpt2 --plm-size small --rank 8 --model-dir "path/to/checkpoint" --ablate-pre-r --pre-r-constant 0 --device cuda:0
 ```
 
+### 冻结检查点的泛化实验
+
+从仓库根目录运行。将 `path/to/run` 换成训练目录，保留其中的 `resolved_config.json` 和完整检查点，并在 `downloaded_plms/` 放好对应的基座模型。评估会从快照读取模型结构、训练场景、回报范围和初始目标回报，无需原始经验池。默认选择该目录下的最佳检查点，也可以用 `--model-dir` 指定某个 epoch 的权重。
+
+```bash
+python AR_MALLM/run_plm.py --test --train-snapshot path/to/run/resolved_config.json --eval-clients 7 --eval-horizon 180 --seed 100003 --device cuda:0 --result-dir AR_MALLM/artifacts/results/clients7_180s
+```
+
+`--eval-clients` 和 `--eval-horizon` 各自接受一个或多个整数。省略其中一个时沿用训练值。任务时长以秒为单位，每秒决策一次。`--eval-seeds` 为所有场景指定同一组种子，省略时使用 `--seed`。这些选项只用于 `--test` 或 `--print-config`。指定 `--model-dir` 时，程序也会在检查点的上一级和上两级目录查找 `resolved_config.json`。
+
+预设 [generalization.json](AR_MALLM/experiments/generalization.json) 组合了 4 种客户端数、4 种时长和 6 个种子。第一条命令只预览配置，第二条命令加载一次权重，运行 96 次独立评估。
+
+```bash
+python AR_MALLM/run_plm.py --config AR_MALLM/experiments/generalization.json --train-snapshot path/to/run/resolved_config.json --print-config
+python AR_MALLM/run_plm.py --test --config AR_MALLM/experiments/generalization.json --train-snapshot path/to/run/resolved_config.json --device cuda:0 --result-dir AR_MALLM/artifacts/results/generalization_p0
+```
+
+以 5 客户端、90 秒训练场景为例，评估时保留原始决策间隔、每个客户端的本地观测和动作空间。
+
+- 对于任务长度 `T`，最后一个客户端的到达时间为 `A = round(40 × T / 90)` 秒。各客户端均匀分布在 `0–A` 秒，按秒取整，每人活跃 `T − A` 秒。单客户端在第 0 秒到达。
+- 当客户端数 `N > 5` 时，将编号 `i` 的嵌入输入映射为 `4 × i / (N − 1)`。环境、动作掩码和串行策略的 `pre_r` 使用真实编号。
+- 位置嵌入索引为 `round(89 × t / (T − 1))`，单步任务取 0。检查点按原有尺寸加载。目标回报初值沿用训练设置，`gamma=1` 时每次扣减已结算的归一化奖励乘以 `90 / T`。
+
+单次评估直接写入指定的 `--result-dir`。批量评估按 `clients_<N>_horizon_<T>/seed_<seed>/` 保存配置、动作记录、逐步团队奖励 `team_rewards` 和 `evaluation_metrics.json`。根目录的 `generalization_summary.csv` 给出每个场景的跨种子均值和标准差。包含训练场景时，表中还会计算相对该场景的指标差值和 QoS 变化百分比。
+
+| 指标 | 计算方式 |
+| --- | --- |
+| `qos_per_active_client_second` | 各决策步的客户端 QoS 总和除以所有客户端的活跃秒数之和 |
+| `mean_team_reward` | 原始团队奖励总和除以实际决策步数 |
+| `user_qos_std_per_active_second` | 先计算每个客户端的每活跃秒 QoS，再取客户端间的标准差 |
+
 ### 基站智能体训练与评估
 
 训练和评估时传入 `--bs-agent`，或在场景配置中设置 `AR_env_config.BS_alg` 为 `rl`。默认场景会把基站加入为第六个智能体。它与客户端共用语言模型骨干，使用独立的观测编码器和动作头。基站动作 `0` 为暂停自动调度，`1–14` 为批大小和业务推理模型的组合。基站的无操作记录会参与训练。

@@ -24,6 +24,7 @@ class JointOfflineRLPolicy(OfflineRLPolicy):
         returns,
         timesteps,
         active_mask,
+        eval_mapping=None,
     ):
         if states.ndim != 4:
             raise ValueError(
@@ -65,7 +66,12 @@ class JointOfflineRLPolicy(OfflineRLPolicy):
         client_ids = torch.arange(
             num_agents, dtype=torch.float32, device=self.device
         ).view(1, 1, num_agents, 1).expand(batch_size, sequence_length, -1, -1)
-        agent_embeddings = self.embed_agent_id(client_ids) + time_embeddings.unsqueeze(2)
+        agent_features = client_ids
+        if eval_mapping is not None:
+            agent_features = client_ids.new_tensor([
+                eval_mapping.agent_feature(i) for i in range(num_agents)
+            ]).view(1, 1, num_agents, 1)
+        agent_embeddings = self.embed_agent_id(agent_features) + time_embeddings.unsqueeze(2)
         active_embeddings = self.embed_active(
             active_mask.to(dtype=torch.float32).unsqueeze(-1)
         ) + time_embeddings.unsqueeze(2)
@@ -182,6 +188,7 @@ class JointOfflineRLPolicy(OfflineRLPolicy):
         timestep,
         forced_actions=None,
         avail_actions=None,
+        eval_mapping=None,
     ):
         states = torch.as_tensor(states, dtype=torch.float32, device=self.device)
         if states.ndim == 2:
@@ -215,6 +222,8 @@ class JointOfflineRLPolicy(OfflineRLPolicy):
         target_return = torch.as_tensor(
             target_return, dtype=torch.float32, device=self.device
         ).reshape(1, 1)
+        if eval_mapping is not None:
+            timestep = eval_mapping.timestep_index(timestep)
         timestep = torch.as_tensor(timestep, dtype=torch.long, device=self.device).reshape(1, 1)
         action_inputs, _, query_offset = self._joint_input_embeddings(
             states.unsqueeze(1),
@@ -222,6 +231,7 @@ class JointOfflineRLPolicy(OfflineRLPolicy):
             target_return,
             timestep,
             active_mask.unsqueeze(1),
+            eval_mapping=eval_mapping,
         )
 
         history = list(self.history_dq)

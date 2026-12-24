@@ -20,6 +20,7 @@ class Env(object):
 
         self.Users = []  # 用户列表
         self.User_num = 0  # 活跃用户数量
+        self.next_user_id = 0  # 已离开的用户不影响后续用户的到达顺序
         self.init_actions = config['AR_env_config'].get('init_actions', ())
         self.max_user_num = config['AR_env_config']['max_user_num']  # 最大用户数量
         self.user_active_flag = np.zeros([self.max_t_ep, self.max_user_num])
@@ -84,13 +85,12 @@ class Env(object):
 
     def start(self):
         # 加入新用户
-        if self.User_num < self.max_user_num:
-            while self.sys_time == self.user_arrive_time[self.User_num]:
-                self.Users[self.User_num].activate(self.sys_time)
-                self.newest_arrive_user.append(self.User_num)
-                self.User_num += 1
-                if self.User_num == self.max_user_num:
-                    break
+        while (self.next_user_id < self.max_user_num
+               and self.sys_time == self.user_arrive_time[self.next_user_id]):
+            self.Users[self.next_user_id].activate(self.sys_time)
+            self.newest_arrive_user.append(self.next_user_id)
+            self.next_user_id += 1
+            self.User_num += 1
 
         # 将每个用户各自缓存中已经到达基站的请求放入基站
         for user in self.Users:

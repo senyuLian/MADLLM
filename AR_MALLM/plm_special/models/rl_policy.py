@@ -303,12 +303,19 @@ class OfflineRLPolicy(nn.Module):
         timestep,
         forced_action=None,
         avail_actions=None,
+        eval_mapping=None,
         **kwargs,
     ):
 
         # 确保agent_id在有效范围内
         if agent_id < 0 or agent_id >= self.num_agents:
             raise ValueError(f"agent_id must be between 0 and {self.num_agents-1}, got {agent_id}")
+
+        # Only the embedding inputs are mapped. Masks and heads use the real agent ID.
+        agent_feature = agent_id
+        if eval_mapping is not None:
+            agent_feature = eval_mapping.agent_feature(agent_id)
+            timestep = eval_mapping.timestep_index(timestep)
 
         # Step 1: process target return and timestep
         target_return = torch.as_tensor(target_return, dtype=torch.float32, device=self.device).reshape(1, 1, 1)
@@ -323,7 +330,7 @@ class OfflineRLPolicy(nn.Module):
         state_features = self._encode_states(state, agent_id)
 
         # Embed each feature separately and add time embeddings
-        agent_id_tensor = torch.as_tensor([agent_id], dtype=torch.float32, device=self.device).reshape(1, 1, 1)
+        agent_id_tensor = torch.as_tensor([agent_feature], dtype=torch.float32, device=self.device).reshape(1, 1, 1)
         agent_id_embeddings = self.embed_agent_id(agent_id_tensor) + time_embeddings
         if self.use_pre_r:
             pre_r_tensor = torch.as_tensor([pre_r], dtype=torch.float32, device=self.device).reshape(1, 1, 1)

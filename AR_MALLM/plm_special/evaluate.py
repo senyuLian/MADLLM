@@ -31,8 +31,10 @@ def _sample_actions(env, model, args, target_return, timestep):
         for agent_id in np.flatnonzero(active & (available.sum(axis=-1) == 1))
     }
 
+    mapping = getattr(args, 'eval_mapping', None)
+    sampling_options = {'eval_mapping': mapping} if mapping is not None else {}
     if getattr(args, 'joint', False) and active.any():
-        kwargs = {'forced_actions': forced}
+        kwargs = dict(sampling_options, forced_actions=forced)
         if env.use_bs_agent:
             kwargs['avail_actions'] = available
         return model.sample_joint(observations, active, target_return, timestep, **kwargs)
@@ -44,7 +46,7 @@ def _sample_actions(env, model, args, target_return, timestep):
         if getattr(args, 'ablate_pre_r', False):
             pre_r = args.pre_r_constant
         obs = observations[agent_id].float().unsqueeze(0).unsqueeze(0)
-        kwargs = {}
+        kwargs = sampling_options.copy()
         if agent_id in forced:
             kwargs['forced_action'] = forced[agent_id]
         if env.use_bs_agent:
@@ -112,6 +114,8 @@ def _run_episode(runner, model, args, target_return, process_reward_fn=None, com
     env = runner.env
     config = runner.config
     t_ep = runner.t_ep
+    mapping = getattr(args, 'eval_mapping', None)
+    reward_multiplier = mapping.reward_multiplier if mapping is not None else 1.0
 
     if env.use_bs_agent:
         _check_hcoma_policy(model, getattr(args, 'joint', False))
@@ -131,7 +135,7 @@ def _run_episode(runner, model, args, target_return, process_reward_fn=None, com
                 )
                 for raw_reward in ready_rewards:
                     reward = process_reward_fn(raw_reward)
-                    target_return = (target_return - reward) / args.gamma
+                    target_return = (target_return - reward * reward_multiplier) / args.gamma
                     episodes_return += reward
                     episodes_len += 1
 

@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 
+import pytest
 import torch
 from peft import get_peft_model_state_dict
 from transformers import GPT2Config
@@ -9,6 +10,7 @@ from plm_special.models.joint_rl_policy import JointOfflineRLPolicy
 from plm_special.models.low_rank import peft_model
 from plm_special.models.rl_policy import OfflineRLPolicy
 from plm_special.models.state_encoder import UserObsEncoder
+from plm_special.generalization import EvaluationMapping
 from run_plm import _experiment_name, load_model, save_model
 
 
@@ -202,6 +204,32 @@ def test_full_checkpoint_preserves_larger_runtime_timestep_embedding(tmp_path):
         source.embed_timestep.weight,
     )
     assert torch.equal(restored.action_head.weight, source.action_head.weight)
+
+
+@pytest.mark.parametrize('rank', [2, -1])
+def test_frozen_evaluation_rejects_missing_time_embeddings(tmp_path, rank):
+    args = SimpleNamespace(rank=rank)
+    save_model(args, _policy(max_ep_len=2, rank=rank), tmp_path)
+    with pytest.raises(RuntimeError, match='size mismatch'):
+        load_model(args, _policy(max_ep_len=5, rank=rank), tmp_path, strict_shapes=True)
+
+
+def test_serial_generalization_maps_only_embedding_inputs():
+    policy = _policy(max_ep_len=89, rank=-1).eval()
+    policy.num_agents = 9
+    mapping = EvaluationMapping(5, 90, 89, 9, 180, 0.5)
+    ids, steps = [], []
+    policy.embed_agent_id.register_forward_pre_hook(lambda _module, value: ids.append(value[0].item()))
+    policy.embed_timestep.register_forward_pre_hook(lambda _module, value: steps.append(value[0].item()))
+    with torch.no_grad():
+        for agent_id, timestep in [(0, 0), (5, 100), (8, 179)]:
+            assert policy.sample(
+                agent_id, 0.0, torch.zeros(1, 1, 24), target_return=0.1,
+                timestep=timestep, forced_action=1, eval_mapping=mapping,
+            ) == 1
+    assert ids == [0, 2.5, 4]
+    assert steps == [0, 50, 89]
+    assert policy.embed_timestep.num_embeddings == 90
 
 
 def test_joint_full_checkpoint_preserves_parallel_action_modules(tmp_path):

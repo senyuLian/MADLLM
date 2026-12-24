@@ -1,4 +1,6 @@
+import csv
 import hashlib
+import io
 import json
 import math
 import os
@@ -16,6 +18,9 @@ from AR_env.assist_func import save_variable
 sys.modules.setdefault('transformers.generation_utils', transformers)
 
 from argparse import ArgumentParser, ArgumentDefaultsHelpFormatter, BooleanOptionalAction
+from copy import deepcopy
+from dataclasses import asdict
+from itertools import product
 from pathlib import Path
 from pprint import pprint
 from types import SimpleNamespace
@@ -30,6 +35,7 @@ from rw_config import get_bs_agent_id, get_config, resolve_config_path
 from baseline_special.utils.constants import BITRATE_LEVELS
 from plm_special.trainer import Trainer
 from plm_special.evaluate import Runner
+from plm_special.generalization import make_scenario, normalized_metrics, summarize
 from plm_special.test import test_on_env
 from plm_special.data.dataset import ExperienceDataset, JointExperienceDataset
 from plm_special.models.joint_rl_policy import JointOfflineRLPolicy
@@ -39,6 +45,13 @@ from plm_special.models.low_rank import load_peft_adapter, peft_model
 from plm_special.utils.utils import set_random_seed
 from plm_special.utils.plm_utils import load_plm
 from plm_special.utils.console_logger import ConsoleLogger
+
+_EVAL_OPTIONS = {'train_snapshot', 'eval_clients', 'eval_horizon', 'eval_seeds'}
+
+
+def _generalization_requested(args):
+    return any(getattr(args, name, None) is not None for name in _EVAL_OPTIONS)
+
 
 def save_model(args, model, save_dir):
     os.makedirs(save_dir, exist_ok=True)
@@ -126,7 +139,7 @@ def _profile_run_id(args, environment):
         'config', 'env_config', 'print_config', 'adapt', 'test', 'run_id',
         'model_dir', 'result_dir', 'device', 'device_out', 'device_mid', 'bs_agent',
     }
-    settings = {key: value for key, value in vars(args).items() if key not in excluded}
+    settings = {key: value for key, value in vars(args).items() if key not in excluded | _EVAL_OPTIONS}
     identity = json.dumps([settings, _environment_settings(environment)], sort_keys=True, allow_nan=False)
     return 'cfg-' + hashlib.sha256(identity.encode('utf-8')).hexdigest()[:12]
 
@@ -135,29 +148,37 @@ def _resolve_experiment(args):
     if getattr(args, 'joint', False):
         args.use_pre_r = 0
 
+    source = getattr(args, 'training_snapshot', None)
     if args.plm_type not in cfg.plm_types:
         raise ValueError(f'unsupported PLM type: {args.plm_type}')
     sizes = cfg.plm_embed_sizes[args.plm_type]
-    if args.plm_size not in sizes:
+    # Earlier Llama and Mistral runs used the literal directory name "base".
+    legacy_base = source is not None and args.plm_size == 'base' and args.plm_type in ('llama', 'mistral')
+    if args.plm_size not in sizes and not legacy_base:
         supported = ', '.join(sizes)
         raise ValueError(f'{args.plm_type} does not support size {args.plm_size!r}. Choose from: {supported}')
 
-    explicit_environment = args.env_config is not None
-    if explicit_environment:
-        requested_environment = Path(args.env_config).expanduser().resolve()
+    if source is not None:
+        environment = deepcopy(source['environment'])
+        environment['Ex_config'] = {}
     else:
-        requested_environment = Path(__file__).with_name('config.json') if args.config else 'config'
-    environment_path = resolve_config_path(requested_environment)
-    args.env_config = str(environment_path)
-    environment = get_config(environment_path)
+        explicit_environment = args.env_config is not None
+        if explicit_environment:
+            requested_environment = Path(args.env_config).expanduser().resolve()
+        else:
+            requested_environment = Path(__file__).with_name('config.json') if args.config else 'config'
+        environment_path = resolve_config_path(requested_environment)
+        args.env_config = str(environment_path)
+        environment = get_config(environment_path)
 
     scene = environment['AR_env_config']
     if args.bs_agent is not None:
         scene['BS_alg'] = 'rl' if args.bs_agent else 'new_heur_inter'
     bs_agent_id = get_bs_agent_id(environment)
-    if args.exp_pool_path is None:
-        args.exp_pool_path = str(default_experience_pool_path(args.joint, bs_agent_id))
-    args.exp_pool_path = str(Path(args.exp_pool_path).expanduser().resolve())
+    if source is None:
+        if args.exp_pool_path is None:
+            args.exp_pool_path = str(default_experience_pool_path(args.joint, bs_agent_id))
+        args.exp_pool_path = str(Path(args.exp_pool_path).expanduser().resolve())
 
     if args.penalty is None:
         args.penalty = scene['penalty']
@@ -165,7 +186,7 @@ def _resolve_experiment(args):
         raise ValueError('penalty must be finite and nonnegative')
     args.penalty = float(args.penalty)
     scene['penalty'] = args.penalty
-    if (explicit_environment or args.config) and 'user_band_trace_path' in scene:
+    if source is None and (explicit_environment or args.config) and 'user_band_trace_path' in scene:
         trace_path = Path(scene['user_band_trace_path']).expanduser()
         scene['user_band_trace_path'] = str((environment_path.parent / trace_path).resolve()) + os.sep
 
@@ -189,10 +210,42 @@ def _resolve_experiment(args):
     if type(max_steps) is not int or max_steps <= 0:
         raise ValueError('RL_config.max_seq_length must be a positive integer')
 
-    if args.config is not None and args.run_id is None:
+    if source is None and args.config is not None and args.run_id is None:
         args.run_id = _profile_run_id(args, environment)
 
     model_name = f'{args.plm_type}_{args.plm_size}'
+    if source is not None:
+        models_dir = Path(args.train_snapshot).parent
+        model_dirs = (models_dir,)
+        results_dir = Path(cfg.results_dir) / 'generalization' / model_name / (args.run_id or models_dir.name)
+    else:
+        models_dir, model_dirs, results_dir = _experiment_dirs(args, model_name, bs_agent_id)
+        if _generalization_requested(args):
+            results_dir = results_dir / 'generalization' / model_name
+    if args.result_dir is not None:
+        results_dir = Path(args.result_dir).expanduser().resolve()
+        args.result_dir = str(results_dir)
+    if args.model_dir is not None:
+        args.model_dir = str(Path(args.model_dir).expanduser().resolve())
+
+    model_dir = cfg.plm_model_dirs.get(args.plm_type, {}).get(args.plm_size, args.plm_size)
+    pretrained = Path(cfg.plm_dir) / args.plm_type / model_dir
+    if source is not None and not pretrained.is_dir():
+        original = pretrained.with_name(args.plm_size)
+        if original.is_dir():
+            pretrained = original
+    environment['Ex_config']['res_path'] = str(results_dir)
+    args.runtime_config = environment
+    return SimpleNamespace(
+        pretrained=pretrained,
+        models_dir=models_dir,
+        results_dir=results_dir,
+        checkpoints=tuple(path / f'early_stop_{args.which_layer}_checkpoint' for path in model_dirs),
+        best_models=tuple(path / f'early_stop_{args.which_layer}_best_model' for path in model_dirs),
+    )
+
+
+def _experiment_dirs(args, model_name, bs_agent_id):
     dataset = Path(args.exp_pool_path).stem
     sample_step = args.sample_step if args.sample_step is not None else 'all'
     dataset_name = f'{dataset}_ss-{sample_step}'
@@ -213,22 +266,7 @@ def _resolve_experiment(args):
         models_dir = models_dir / args.run_id
         results_dir = results_dir / model_name / args.run_id
         model_dirs = (models_dir,)
-    if args.result_dir is not None:
-        results_dir = Path(args.result_dir).expanduser().resolve()
-        args.result_dir = str(results_dir)
-    if args.model_dir is not None:
-        args.model_dir = str(Path(args.model_dir).expanduser().resolve())
-
-    model_dir = cfg.plm_model_dirs.get(args.plm_type, {}).get(args.plm_size, args.plm_size)
-    environment['Ex_config']['res_path'] = str(results_dir)
-    args.runtime_config = environment
-    return SimpleNamespace(
-        pretrained=Path(cfg.plm_dir) / args.plm_type / model_dir,
-        models_dir=models_dir,
-        results_dir=results_dir,
-        checkpoints=tuple(path / f'early_stop_{args.which_layer}_checkpoint' for path in model_dirs),
-        best_models=tuple(path / f'early_stop_{args.which_layer}_best_model' for path in model_dirs),
-    )
+    return models_dir, model_dirs, results_dir
 
 
 def _select_test_checkpoint(args, paths):
@@ -270,7 +308,8 @@ def _run_snapshot(args, paths):
     return {
         'parameters': {
             key: value for key, value in vars(args).items()
-            if key not in {'runtime_config', 'print_config'}
+            if key not in {'runtime_config', 'print_config', 'training_snapshot'}
+            and (key not in _EVAL_OPTIONS or value is not None)
         },
         'environment': _environment_settings(args.runtime_config),
         'paths': {
@@ -290,6 +329,10 @@ def _run_snapshot(args, paths):
 
 def _write_snapshot(path, snapshot):
     payload = json.dumps(snapshot, ensure_ascii=False, indent=2, allow_nan=False) + '\n'
+    _write_text(path, payload)
+
+
+def _write_text(path, payload):
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, suffix='.tmp', delete=False) as file:
         temporary_path = Path(file.name)
@@ -300,45 +343,33 @@ def _write_snapshot(path, snapshot):
         temporary_path.unlink(missing_ok=True)
 
 
-def load_model(args, model, model_dir):
+def load_model(args, model, model_dir, *, strict_shapes=False):
     if args.rank > 0:
         # The default adapter already exists because run() constructs the PEFT
         # model first. Loading another adapter with that name raises in PEFT.
-        load_peft_adapter(model.plm, model_dir)
-        # load other modules except plm
-        ckpt_path = os.path.join(model_dir, 'modules_except_plm.bin')
-        state_dict = torch.load(ckpt_path, map_location='cpu', weights_only=True)
+        loaded = load_peft_adapter(model.plm, model_dir)
+        if strict_shapes and (loaded.unexpected_keys or any('lora_' in key for key in loaded.missing_keys)):
+            raise ValueError(f'LoRA weights in {model_dir} do not match the policy')
+        weights = model.modules_except_plm
+        filename = 'modules_except_plm.bin'
+    else:
+        weights = model
+        filename = 'model.bin'
 
-        # Some older checkpoints were trained with a different max_ep_len, which changes
-        # the size of the timestep embedding. Resize it to match the checkpoint before loading.
+    state_dict = torch.load(Path(model_dir) / filename, map_location='cpu', weights_only=True)
+    if not strict_shapes:
+        # Older checkpoints may have fewer rows than the original evaluation environment.
         timestep_index = next(
             index
             for index, module in enumerate(model.modules_except_plm)
             if module is model.embed_timestep
         )
         timestep_key = f'{timestep_index}.weight'
+        if args.rank < 0:
+            _fit_timestep_embedding(model, state_dict, 'embed_timestep.weight')
+            timestep_key = f'modules_except_plm.{timestep_key}'
         _fit_timestep_embedding(model, state_dict, timestep_key)
-
-        model.modules_except_plm.load_state_dict(state_dict)
-    else:
-        # lora is disabled, load whole model
-        state_dict = torch.load(
-            os.path.join(model_dir, 'model.bin'),
-            map_location='cpu',
-            weights_only=True,
-        )
-        _fit_timestep_embedding(model, state_dict, 'embed_timestep.weight')
-        timestep_index = next(
-            index
-            for index, module in enumerate(model.modules_except_plm)
-            if module is model.embed_timestep
-        )
-        _fit_timestep_embedding(
-            model,
-            state_dict,
-            f'modules_except_plm.{timestep_index}.weight',
-        )
-        model.load_state_dict(state_dict)
+    weights.load_state_dict(state_dict)
     return model
 
 
@@ -401,17 +432,30 @@ def adapt(args, model, exp_dataset, exp_dataset_info, checkpoint_dir, best_model
 
 
 def test(args, model, exp_dataset_info, model_dir, eval_process_reward_fn):
-    runner = test_on_env(config=args.runtime_config)
     model = load_model(args, model, model_dir)
     print('Load model from:', model_dir)
+    return _evaluate(args, model, exp_dataset_info, eval_process_reward_fn)
+
+
+def _evaluate(args, model, exp_dataset_info, eval_process_reward_fn):
+    runner = test_on_env(config=args.runtime_config)
     target_return = exp_dataset_info.max_return * args.target_return_scale
 
     qos, std, all_std, team_reward, ct_lst = runner.evaluate_on_AR_Env(
         args, model, target_return, eval_process_reward_fn
     )
-    config = args.runtime_config
+    metrics = {
+        'total_qos': float(qos),
+        'user_qos_std': float(std),
+        'stage_qos_std_sum': float(all_std),
+    }
+    generalization = getattr(args, 'eval_mapping', None) is not None
+    if generalization:
+        metrics.update(normalized_metrics(runner.env, runner.t_ep, team_reward))
+    if generalization or runner.env.use_bs_agent:
+        metrics['total_team_reward'] = float(team_reward)
 
-    result_dir = Path(config['Ex_config']['res_path'])
+    result_dir = Path(args.runtime_config['Ex_config']['res_path'])
     result_dir.mkdir(parents=True, exist_ok=True)
 
     save_variable(runner.env.User_Qos_memory, result_dir / 'user_qos')
@@ -420,30 +464,19 @@ def test(args, model, exp_dataset_info, model_dir, eval_process_reward_fn):
         save_variable(runner.env.Users[i].dense_rate_memory, result_dir / f'dense_{i}')
 
     save_variable(ct_lst, result_dir / 'ct_lst_test')
-    metrics = {
-        'total_qos': float(qos),
-        'user_qos_std': float(std),
-        'stage_qos_std_sum': float(all_std),
-    }
     if runner.env.use_bs_agent:
-        metrics['total_team_reward'] = float(team_reward)
         _write_snapshot(result_dir / 'base_station_actions.json', runner.env.bs_action_history)
+    if generalization:
+        save_variable(runner.env.get_all_reward(), result_dir / 'team_rewards')
+        print('QoS per active client second =', metrics['qos_per_active_client_second'])
     _write_snapshot(result_dir / 'evaluation_metrics.json', metrics)
     print('the test total qos = ' + str(qos))
     print('the std of users qos = ' + str(std))
     print('the all_std of users qos = ' + str(all_std))
+    return metrics
 
 
-
-def run(args):
-    paths = _resolve_experiment(args)
-    snapshot = _run_snapshot(args, paths)
-    if args.print_config:
-        print(json.dumps(snapshot, indent=2, allow_nan=False))
-        return
-    print('Arguments:')
-    pprint(snapshot['parameters'])
-
+def _load_dataset(args, snapshot):
     exp_pool_path = Path(args.exp_pool_path)
     if not exp_pool_path.is_file():
         raise FileNotFoundError(
@@ -453,11 +486,6 @@ def run(args):
     config = args.runtime_config
     bs_agent_id = get_bs_agent_id(config)
     num_agents = config['env_config']['n_agent']
-    
-    # 1. set seed
-    set_random_seed(args.seed)
-
-    # 2. create training dataset, fetch info
     with exp_pool_path.open('rb') as file:
         pool_stat = os.fstat(file.fileno())
         exp_pool = pickle.load(file)
@@ -514,27 +542,6 @@ def run(args):
             sample_step=args.sample_step,
             bs_agent_id=bs_agent_id,
         )
-    exp_dataset_info = SimpleNamespace(**exp_dataset.exp_dataset_info)
-    if exp_dataset_info.min_action < 0 or exp_dataset_info.max_action >= BITRATE_LEVELS:
-        raise ValueError(
-            f'experience actions must be in [0, {BITRATE_LEVELS - 1}], got '
-            f'[{exp_dataset_info.min_action}, {exp_dataset_info.max_action}]'
-        )
-    expected_state_dim = config['agent_config']['n_obs']
-    if exp_dataset_info.state_dim != expected_state_dim:
-        raise ValueError(
-            f'experience states have {exp_dataset_info.state_dim} features; '
-            f'config expects {expected_state_dim}'
-        )
-    if not args.joint:
-        if exp_dataset_info.min_agent_id < 0 or exp_dataset_info.max_agent_id >= num_agents:
-            raise ValueError(
-                f'experience agent ids must be in [0, {num_agents - 1}], got '
-                f'[{exp_dataset_info.min_agent_id}, {exp_dataset_info.max_agent_id}]'
-            )
-    print('Experience dataset info:')
-    pprint(exp_dataset_info)
-
     batches_per_epoch = math.ceil(len(exp_dataset) / args.batch_size)
     optimizer_steps = args.num_epochs * math.ceil(batches_per_epoch / args.grad_accum_steps)
     snapshot['dataset'] = {
@@ -550,9 +557,35 @@ def run(args):
         snapshot['derived']['optimizer_steps'] = optimizer_steps
         if args.warmup_steps > optimizer_steps:
             print(f'Warmup is set to {args.warmup_steps} steps. This run plans {optimizer_steps} optimizer updates.')
+    return exp_dataset
 
-    # 3. create model
-    # 3.1 load plm
+
+def _validate_dataset_info(args, info):
+    # Validate against the training layout before constructing any evaluation scene.
+    config = args.runtime_config
+    num_agents = config['env_config']['n_agent']
+    if info.min_action < 0 or info.max_action >= BITRATE_LEVELS:
+        raise ValueError(
+            f'experience actions must be in [0, {BITRATE_LEVELS - 1}], got '
+            f'[{info.min_action}, {info.max_action}]'
+        )
+    expected_state_dim = config['agent_config']['n_obs']
+    if info.state_dim != expected_state_dim:
+        raise ValueError(f'experience states have {info.state_dim} features; config expects {expected_state_dim}')
+    if args.joint:
+        if info.num_agents != num_agents or info.num_actions != BITRATE_LEVELS:
+            raise ValueError('joint dataset dimensions do not match the training configuration')
+    elif info.min_agent_id < 0 or info.max_agent_id >= num_agents:
+        raise ValueError(
+            f'experience agent ids must be in [0, {num_agents - 1}], got '
+            f'[{info.min_agent_id}, {info.max_agent_id}]'
+        )
+
+
+def _build_policy(args, paths, max_ep_len):
+    config = args.runtime_config
+    bs_agent_id = get_bs_agent_id(config)
+    num_agents = config['env_config']['n_agent']
     # args.device_out and args.device_mid are used for model parallelism (currently only support llama) 
     # For data/modules near the input side, we use args.device.
     # For data/modules near the output side, we use args.device_out.
@@ -599,10 +632,9 @@ def run(args):
     )
     if plm_embed_size is None:
         raise ValueError('unable to determine the PLM hidden size from its config')
-    max_ep_len = max(
-        exp_dataset_info.max_timestep,
-        config['RL_config']['max_seq_length'] - 1,
-    )
+    source = getattr(args, 'training_snapshot', None)
+    if source is not None and source['model'].get('hidden_size', plm_embed_size) != plm_embed_size:
+        raise ValueError(f'backbone at {plm_path} has a different hidden size from the training snapshot')
     policy_type = JointOfflineRLPolicy if args.joint else OfflineRLPolicy
     rl_policy = policy_type(
         state_feature_dim=args.state_feature_dim,
@@ -620,7 +652,7 @@ def run(args):
         bs_agent_id=bs_agent_id,
     )
 
-    snapshot['model'] = {
+    model_info = {
         'policy_mode': 'joint' if args.joint else 'serial',
         'num_agents': num_agents,
         'bs_agent_id': bs_agent_id,
@@ -628,14 +660,125 @@ def run(args):
         'hidden_size': plm_embed_size,
         'timestep_embeddings': rl_policy.embed_timestep.num_embeddings,
     }
+    return rl_policy, model_info
 
-    # 5. start training/testing
-    def process_reward(reward, 
-                       max_reward=exp_dataset_info.max_reward, 
-                       min_reward=exp_dataset_info.min_reward, 
-                       scale=args.scale):
-        return _normalize_reward(reward, min_reward, max_reward, scale)
-    
+
+def _evaluation_plan(args, paths, dataset):
+    training = args.runtime_config
+    clients = args.eval_clients or [training['AR_env_config']['max_user_num']]
+    horizons = args.eval_horizon or [training['RL_config']['max_seq_length']]
+    seeds = args.eval_seeds or [args.seed]
+    single_output = args.result_dir is not None and len(clients) * len(horizons) * len(seeds) == 1
+    plan = []
+    for n, horizon in product(clients, horizons):
+        config, mapping = make_scenario(training, n, horizon, args.gamma, dataset.get('max_timestep'))
+        for seed in seeds:
+            directory = paths.results_dir
+            if not single_output:
+                directory = directory / f'clients_{n}_horizon_{horizon}' / f'seed_{seed}'
+            plan.append((config, mapping, seed, directory))
+    return plan
+
+
+def _evaluation_snapshot(snapshot, config, mapping, seed, directory):
+    environment = _environment_settings(config)
+    environment['env_config'] = config['env_config']
+    result = {
+        **snapshot,
+        'parameters': {**snapshot['parameters'], 'seed': seed, 'result_dir': str(directory)},
+        'paths': {**snapshot['paths'], 'result_dir': str(directory)},
+        'environment': environment,
+        'generalization': asdict(mapping),
+    }
+    if 'model' in snapshot:
+        result['model'] = {
+            **snapshot['model'],
+            'num_agents': config['env_config']['n_agent'],
+            'bs_agent_id': get_bs_agent_id(config),
+        }
+    return result
+
+
+def _evaluate_scenarios(args, paths, snapshot, plan, model, info, process_reward):
+    checkpoint = _select_test_checkpoint(args, paths)
+    load_model(args, model, checkpoint, strict_shapes=True)
+    model.requires_grad_(False)
+    model.eval()
+    print('Load model from:', checkpoint)
+
+    results = {}
+    for config, mapping, seed, directory in plan:
+        config['Ex_config']['res_path'] = str(directory)
+        case_args = SimpleNamespace(**vars(args))
+        case_args.runtime_config = config
+        case_args.eval_mapping = mapping
+        case_args.seed = seed
+        # The action heads are shared. Only the runtime layout changes between episodes.
+        model.num_agents = config['env_config']['n_agent']
+        model.bs_agent_id = get_bs_agent_id(config)
+        print(f'Evaluating {mapping.clients} clients, {mapping.horizon} steps, seed {seed}')
+        metrics = _evaluate(case_args, model, info, process_reward)
+        results.setdefault((mapping.clients, mapping.horizon), []).append(metrics)
+        case_snapshot = _evaluation_snapshot(snapshot, config, mapping, seed, directory)
+        _write_snapshot(directory / 'resolved_eval_config.json', {
+            **case_snapshot, 'phase': 'test', 'evaluated_checkpoint': str(checkpoint),
+        })
+
+    baseline = (
+        args.runtime_config['AR_env_config']['max_user_num'],
+        args.runtime_config['RL_config']['max_seq_length'],
+    )
+    rows = summarize(results, baseline)
+    table = io.StringIO()
+    writer = csv.DictWriter(table, fieldnames=list(rows[0]), lineterminator='\n')
+    writer.writeheader()
+    writer.writerows(rows)
+    summary_path = (plan[0][3] if len(plan) == 1 else paths.results_dir) / 'generalization_summary.csv'
+    _write_text(summary_path, table.getvalue())
+    print('Generalization summary:', summary_path)
+
+
+def run(args):
+    paths = _resolve_experiment(args)
+    snapshot = _run_snapshot(args, paths)
+    source = getattr(args, 'training_snapshot', None)
+    if source is not None:
+        snapshot['dataset'] = source['dataset']
+        snapshot['model'] = source['model']
+    generalization = _generalization_requested(args)
+    if args.print_config:
+        plan = _evaluation_plan(args, paths, snapshot.get('dataset', {})) if generalization else None
+        if plan and len(plan) == 1:
+            snapshot = _evaluation_snapshot(snapshot, *plan[0])
+        elif plan:
+            snapshot['evaluations'] = [
+                {**asdict(mapping), 'seed': seed, 'result_dir': str(directory),
+                 'user_arrive_time': config['AR_env_config']['user_arrive_time'],
+                 'user_active_time': config['AR_env_config']['user_active_time']}
+                for config, mapping, seed, directory in plan
+            ]
+        print(json.dumps(snapshot, indent=2, allow_nan=False))
+        return
+    print('Arguments:')
+    pprint(snapshot['parameters'])
+    set_random_seed(args.seed)
+
+    exp_dataset = _load_dataset(args, snapshot) if source is None else None
+    exp_dataset_info = SimpleNamespace(**snapshot['dataset'])
+    _validate_dataset_info(args, exp_dataset_info)
+    plan = _evaluation_plan(args, paths, snapshot['dataset']) if generalization else None
+    print('Experience dataset info:')
+    pprint(exp_dataset_info)
+
+    if source is None:
+        max_ep_len = max(exp_dataset_info.max_timestep, args.runtime_config['RL_config']['max_seq_length'] - 1)
+    else:
+        max_ep_len = source['model']['timestep_embeddings'] - 1
+    rl_policy, snapshot['model'] = _build_policy(args, paths, max_ep_len)
+
+    def process_reward(reward):
+        return _normalize_reward(reward, exp_dataset_info.min_reward, exp_dataset_info.max_reward, args.scale)
+
     if args.adapt:
         checkpoint_dir = paths.checkpoints[0]
         best_model_dir = paths.best_models[0]
@@ -659,12 +802,68 @@ def run(args):
             finally:
                 sys.stdout = original_stdout
     if args.test:
+        if plan:
+            return _evaluate_scenarios(args, paths, snapshot, plan, rl_policy, exp_dataset_info, process_reward)
         model_dir = _select_test_checkpoint(args, paths)
         test(args, rl_policy, exp_dataset_info, model_dir, process_reward)
         snapshot['model']['timestep_embeddings'] = rl_policy.embed_timestep.num_embeddings
         _write_snapshot(paths.results_dir / 'resolved_eval_config.json', {
             **snapshot, 'phase': 'test', 'evaluated_checkpoint': str(model_dir),
         })
+
+
+def _snapshot_path(args):
+    if args.train_snapshot is not None:
+        return Path(args.train_snapshot).expanduser().resolve()
+    if args.model_dir is not None:
+        checkpoint = Path(args.model_dir).expanduser().resolve()
+        for parent in (checkpoint.parent, checkpoint.parent.parent):
+            candidate = parent / 'resolved_config.json'
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+def _snapshot_arguments(parser, arguments, path):
+    """Restore the policy and reward settings, keeping evaluation devices and seeds local."""
+    with path.open(encoding='utf-8') as file:
+        source = json.load(file)
+    if not isinstance(source, dict) or 'generalization' in source:
+        raise ValueError('expected the original training snapshot')
+    params = source['parameters']
+    environment = source['environment']
+    model = source['model']
+    dataset = source['dataset']
+    settings = {
+        key: params[key] for key in (
+            'plm_type', 'plm_size', 'rank', 'state_feature_dim', 'w', 'gamma', 'scale',
+            'use_pre_r', 'target_return_scale', 'which_layer',
+        )
+    }
+    settings['joint'] = params.get('joint', model.get('policy_mode') == 'joint')
+    settings['bs_agent'] = get_bs_agent_id(environment) is not None
+    settings['penalty'] = environment['AR_env_config']['penalty']
+    for key in ('max_reward', 'min_reward', 'max_return'):
+        if not math.isfinite(dataset[key]):
+            raise ValueError(f'dataset.{key} must be finite')
+    if dataset['min_reward'] > dataset['max_reward']:
+        raise ValueError('dataset.min_reward exceeds dataset.max_reward')
+    rows = model['timestep_embeddings']
+    last_step = dataset['max_timestep']
+    if type(last_step) is not int or last_step < 0:
+        raise ValueError('dataset.max_timestep must be a nonnegative integer')
+    if type(rows) is not int or rows <= last_step:
+        raise ValueError('model.timestep_embeddings does not cover the training timesteps')
+
+    parser.set_defaults(**settings, seed=params.get('seed', cfg.seed))
+    args = parser.parse_args(arguments)
+    for key, value in settings.items():
+        if getattr(args, key) != value:
+            raise ValueError(f'--{key.replace("_", "-")} must match the training snapshot ({value})')
+    args.train_snapshot = str(path)
+    args.training_snapshot = source
+    return args
+
 
 def parse_args(argv=None):
     argv = sys.argv[1:] if argv is None else argv
@@ -732,6 +931,21 @@ def parse_args(argv=None):
     parser.add_argument('--model-dir', help='model weight dir for testing')
     parser.add_argument('--result-dir', help='directory for evaluation outputs')
     parser.add_argument(
+        '--train-snapshot', help='training resolved_config.json for evaluation without the experience pool',
+    )
+    parser.add_argument(
+        '--eval-clients', nargs='+', type=int, metavar='N',
+        help='client counts for frozen evaluation (default: training count)',
+    )
+    parser.add_argument(
+        '--eval-horizon', nargs='+', type=int, metavar='T',
+        help='task lengths in seconds for frozen evaluation (default: training length)',
+    )
+    parser.add_argument(
+        '--eval-seeds', nargs='+', type=int, metavar='SEED',
+        help='seeds for every evaluation scenario (default: --seed)',
+    )
+    parser.add_argument(
         '--ablate-pre-r', dest='ablate_pre_r', action='store_true',
         help='replace pre_r with a constant during evaluation',
     )
@@ -764,7 +978,25 @@ def parse_args(argv=None):
             profile_overrides = profile_arguments(profile_path, vars(parser.parse_args([])))
         except (OSError, ValueError) as exc:
             parser.error(f'{profile_path}: {exc}')
-    args = parser.parse_args([*profile_overrides, *argv])
+    arguments = [*profile_overrides, *argv]
+    args = parser.parse_args(arguments)
+    if _generalization_requested(args):
+        if args.adapt:
+            parser.error('generalization options are for --test and --print-config only')
+        for name in ('eval_clients', 'eval_horizon', 'eval_seeds'):
+            values = getattr(args, name)
+            if values and len(set(values)) != len(values):
+                parser.error(f'--{name.replace("_", "-")} contains duplicate values')
+        if any(value <= 0 for value in (args.eval_clients or []) + (args.eval_horizon or [])):
+            parser.error('--eval-clients and --eval-horizon must be positive')
+        path = _snapshot_path(args)
+        if path is not None:
+            try:
+                args = _snapshot_arguments(parser, arguments, path)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                parser.error(f'{path}: invalid training snapshot: {exc}')
+        if any(not 0 <= seed < 2**32 for seed in [args.seed, *(args.eval_seeds or [])]):
+            parser.error('evaluation seeds must be in [0, 2**32)')
     if profile_path is not None:
         args.config = str(profile_path)
     if args.joint:
