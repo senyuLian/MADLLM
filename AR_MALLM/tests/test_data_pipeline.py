@@ -8,6 +8,8 @@ import torch
 from config import cfg
 from make_exp_pool import build_experience_pool, build_joint_experience_data
 from AR_env.AR_env_rl import Env
+from AR_env.BaseStation import BS_ACTION_COUNT
+from AR_env.User import User
 from AR_env.episode_batch import Episode_Batch
 from plm_special.evaluate import Runner
 from plm_special.test import test_on_env
@@ -16,7 +18,8 @@ from plm_special.data.exp_pool import ExperiencePool
 from plm_special.models.rl_policy import OfflineRLPolicy
 from plm_special.models.state_encoder import BaseStationObsEncoder, UserObsEncoder
 from plm_special.utils.utils import isolated_random_seed, process_batch
-from rw_config import get_config
+from make_exp_pool import collect_base_station_records
+from rw_config import apply_agent_layout, get_config
 
 
 def _state(value=0.0):
@@ -280,6 +283,124 @@ def test_joint_experience_builder_groups_clients_and_masks_bootstrap_actions():
     assert all('pre_r' not in transition for transition in data['episodes'])
 
 
+def test_joint_experience_builder_supports_multiple_base_stations():
+    import copy
+
+    config = {
+        'env_config': {'n_agent': 4},
+        'agent_config': {'n_action': 16, 'n_obs': 24},
+        'RL_config': {'max_seq_length': 3},
+        'AR_env_config': {
+            'max_user_num': 2,
+            'BS_alg': 'rl',
+            'bs_num': 2,
+            'user_arrive_time': [0, 0],
+            'user_active_time': 3,
+            'init_actions': [1, 1],
+        },
+    }
+    records = []
+    for timestep in range(3):
+        for agent_id in range(4):
+            is_bs = agent_id >= 2
+            records.append({
+                'episode': 0,
+                'step': timestep,
+                'agent_id': agent_id,
+                'obs': _state(float(timestep + agent_id)),
+                'agent_action': 5 if is_bs else (1 if timestep < 2 else 2),
+                'agent_active': True,
+                'agent_reward': 0.0 if is_bs else float(agent_id + timestep),
+                'reward': float(timestep + 1),
+                'timestamp': timestep * 1000,
+            })
+
+    data = build_joint_experience_data(records, config)
+    assert data['metadata']['bs_agent_ids'] == [2, 3]
+    assert data['metadata']['bs_num'] == 2
+    assert data['metadata']['bs_agent_id'] == 2
+    assert data['metadata']['num_agents'] == 4
+    episode = data['episodes'][0]
+    assert episode['states'].shape == (3, 4, 24)
+    assert episode['actions'][:, 2:].tolist() == [[5, 5]] * 3
+    assert episode['active_mask'].all()
+    assert episode['policy_mask'][:, 2:].all()
+    assert not episode['forced_action_mask'][:, 2:].any()
+
+    dataset = JointExperienceDataset(data, gamma=1.0, scale=1.0, max_length=2)
+    assert dataset.bs_agent_ids == [2, 3]
+    assert dataset.bs_agent_id == 2
+
+    corrupt = copy.deepcopy(data)
+    corrupt['episodes'][0]['actions'][0, 3] = 15
+    with pytest.raises(ValueError, match='outside the valid range'):
+        JointExperienceDataset(corrupt, max_length=2)
+
+    missing_bs = copy.deepcopy(data)
+    missing_bs['episodes'][0]['active_mask'][:, 3] = False
+    missing_bs['episodes'][0]['policy_mask'][:, 3] = False
+    missing_bs['episodes'][0]['actions'][:, 3] = 0
+    with pytest.raises(ValueError, match='base station decision at every step'):
+        JointExperienceDataset(missing_bs, max_length=2)
+
+
+def test_serial_pool_supports_multiple_base_stations_and_shared_pre_r():
+    records = []
+    for timestep in range(2):
+        for agent_id, reward in ((0, 2.0), (1, 4.0), (2, 0.0), (3, 0.0)):
+            records.append({
+                'episode': 0,
+                'step': timestep,
+                'agent_id': agent_id,
+                'obs': _state(),
+                'agent_action': 3 if agent_id < 2 else 5,
+                'agent_reward': reward,
+                'reward': 3.0,
+                'agent_active': True,
+            })
+
+    pool = build_experience_pool(records, penalty=0.5, bs_agent_ids=[2, 3])
+    assert pool.bs_agent_ids == [2, 3]
+    assert pool.bs_agent_id == 2
+    # step 0 has no previous decisions; step 1 uses the previous step's client rewards.
+    assert pool.pre_rs[:4] == [0.0] * 4
+    assert pool.pre_rs[4] == pytest.approx(2.0)
+    assert pool.pre_rs[5] == pytest.approx(2.5)
+    assert pool.pre_rs[6] == pool.pre_rs[7] == pytest.approx(2.5)
+
+    dataset = ExperienceDataset(pool, gamma=1.0, scale=1.0, max_length=2)
+    assert dataset.bs_agent_ids == [2, 3]
+    with pytest.raises(ValueError, match='does not match'):
+        ExperienceDataset(pool, max_length=2, bs_agent_ids=[5])
+
+    missing_bs = [record for record in records if not (
+        record['step'] == 0 and record['agent_id'] == 3
+    )]
+    with pytest.raises(ValueError, match='ending with all base station decisions'):
+        build_experience_pool(missing_bs, penalty=0.5, bs_agent_ids=[2, 3])
+
+
+def test_collect_base_station_records_supports_multiple_base_stations():
+    scene = get_config(cfg._module_dir / 'config.json')
+    scene['AR_env_config'].update(
+        BS_alg='rl', bs_num=2, max_user_num=2,
+        user_arrive_time=[0, 1000],
+        fixed_band=[60000, 60000],
+        init_actions=[1, 1],
+        user_active_time=4,
+    )
+    scene['RL_config']['max_seq_length'] = 5
+    apply_agent_layout(scene)
+
+    records = collect_base_station_records(scene, num_episodes=1, seed=0)
+    bs_records = [record for record in records if record['agent_id'] in (2, 3)]
+    assert {record['agent_id'] for record in bs_records} == {2, 3}
+    assert all(0 <= record['agent_action'] < BS_ACTION_COUNT for record in bs_records)
+    data = build_joint_experience_data(records, scene)
+    assert data['metadata']['num_agents'] == 4
+    assert data['metadata']['bs_agent_ids'] == [2, 3]
+
+
 def test_joint_experience_builder_rejects_missing_client_decisions():
     config = {
         'env_config': {'n_agent': 1},
@@ -341,7 +462,9 @@ def test_environment_waits_for_step_queries_before_reward_is_ready():
         SimpleNamespace(id=index, user_id=0, t_ep=0)
         for index in range(2)
     ]
-    user = SimpleNamespace(id=0, cur_query_list=queries)
+    user = User(0, band_trace=[60000])
+    user.cur_query_list = queries
+    env.Users = [user]
 
     env.register_step_queries(0, user)
     env.register_reward_step(1)
@@ -353,10 +476,12 @@ def test_environment_waits_for_step_queries_before_reward_is_ready():
         query.User_QoS = 0.5
         query.geneTime = 0
         query.end_time = 1
+        query.end_flag = True
         env._record_query_qos(query)
 
     assert env.reward_step_is_ready(0)
     assert len(env.User_Qos_memory) == 2
+    assert user.completed_queries == queries
     assert env.get_ready_rewards(0, 2) == (2, [0.0, 1.0])
 
 
@@ -381,6 +506,7 @@ def test_expired_query_cleanup_only_scans_newly_expired_bins():
     env.sys_time = 1600
     env._cleaned_bin_count = 0
     env.BaseStation = SimpleNamespace(Histogram=Histogram())
+    env.Users = [User(0, band_trace=[60000])]
     env.Qos_memory = []
     env.User_Qos_memory = []
     env._resolved_queries_by_step = defaultdict(int)
@@ -409,6 +535,7 @@ def test_expired_query_cleanup_only_scans_newly_expired_bins():
     assert [len(histogram.query_bins[i]) for i in range(6)] == [0, 0, 0, 1, 1, 1]
     assert len(env.User_Qos_memory) == 3
     assert [entry[4] - entry[3] for entry in env.User_Qos_memory] == [2000, 2000, 2000]
+    assert env.Users[0].completed_end_times == [1000, 1200, 1400]
 
     # Calling again at the same time does not revisit already-cleaned bins.
     env._cleanup_expired_queries()

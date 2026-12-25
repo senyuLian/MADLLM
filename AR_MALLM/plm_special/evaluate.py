@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from inspect import Parameter, signature
 
 import torch
@@ -117,14 +118,17 @@ def _run_episode(runner, model, args, target_return, process_reward_fn=None, com
     mapping = getattr(args, 'eval_mapping', None)
     reward_multiplier = mapping.reward_multiplier if mapping is not None else 1.0
 
+    action_streams = nullcontext()
     if env.use_bs_agent:
         _check_hcoma_policy(model, getattr(args, 'joint', False))
+        if hasattr(model, 'evaluation_action_streams'):
+            action_streams = model.evaluation_action_streams(args.seed)
 
     was_training = getattr(model, 'training', None)
     model.clear_dq()
     model.eval()
     try:
-        with torch.no_grad():
+        with torch.no_grad(), action_streams:
             episodes_return, episodes_len = 0, 0
             next_reward_step = 0
 

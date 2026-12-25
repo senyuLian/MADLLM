@@ -89,8 +89,10 @@ class GPU(object):
 
 
 class BaseStation(object):
-    def __init__(self):
-        self.gpu_num = 1
+    def __init__(self, gpu_num=1):
+        if isinstance(gpu_num, bool) or not isinstance(gpu_num, int) or gpu_num < 1:
+            raise ValueError(f'gpu_num must be a positive integer, got {gpu_num!r}')
+        self.gpu_num = gpu_num
         self.gpu_cluster = []
         self.Histogram = Histogram()
         for i in range(0, self.gpu_num):

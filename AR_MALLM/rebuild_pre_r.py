@@ -27,9 +27,36 @@ from pathlib import Path
 
 import numpy as np
 
-from AR_env.AR_env_rl import Env
-from plm_special.data.exp_pool import ExperiencePool
-from rw_config import get_bs_agent_id, get_config
+from AR_env.AR_env_rl import Env, normalize_user_window
+from AR_env.User import observation_window, update_time
+from plm_special.data.exp_pool import ExperiencePool, pool_bs_agent_ids
+from rw_config import apply_agent_layout, get_bs_agent_ids, get_config
+
+
+def _legacy_completed_queries(user, now):
+    """Reproduce the generation-order cutoff used by older experience pools."""
+    for group in reversed(user.effective_query_list):
+        for query in reversed(group):
+            if not query.end_flag or query.end_time > now:
+                continue
+            if query.end_time < now - 2 * update_time:
+                return
+            yield query
+
+
+def _matches_observation(env, agent_id, observed, expected):
+    if np.allclose(observed, expected, rtol=1e-5, atol=1e-5):
+        return True
+    # Only the first six client features changed. Replay still checks the full stored vector.
+    if agent_id >= env.max_user_num:
+        return False
+    user = env.Users[agent_id]
+    if env.sys_time - user.gene_time < 2 * update_time:
+        return False
+    legacy = observed.copy()
+    queries = _legacy_completed_queries(user, env.sys_time)
+    legacy[:6] = normalize_user_window(observation_window(queries, env.sys_time, update_time))
+    return np.allclose(legacy, expected, rtol=1e-5, atol=1e-5)
 
 
 def replay_episode(config, episode_id, entries, verify=True):
@@ -88,7 +115,7 @@ def replay_episode(config, episode_id, entries, verify=True):
                             f'episode {episode_id} step {t_ep} agent {agent_id} has state '
                             f'shape {state.shape}, expected ({env.n_obs},)'
                         )
-                    if not np.allclose(obs[agent_id], state, rtol=1e-5, atol=1e-5):
+                    if not _matches_observation(env, agent_id, obs[agent_id], state):
                         max_diff = float(np.max(np.abs(obs[agent_id] - state)))
                         raise ValueError(
                             f'episode {episode_id} step {t_ep} agent {agent_id} '
@@ -217,20 +244,21 @@ def rebuild(args):
     scene = config['AR_env_config']
     if getattr(args, 'bs_agent', False):
         scene['BS_alg'] = 'rl'
-    bs_agent_id = get_bs_agent_id(config)
-    num_agents = scene['max_user_num'] + int(bs_agent_id is not None)
     if args.penalty is not None:
         if not math.isfinite(args.penalty) or args.penalty < 0:
             raise ValueError('--penalty must be finite and nonnegative')
         scene['penalty'] = float(args.penalty)
     else:
         scene['penalty'] = float(scene['penalty'])
+    apply_agent_layout(config)
+    bs_agent_ids = get_bs_agent_ids(config)
+    num_agents = scene['max_user_num'] + len(bs_agent_ids)
     print(f'Replaying with env_config={config_path}')
     print(f'Using AR_env_config.penalty={scene["penalty"]:g}')
 
     pool = _load_pool(input_path)
-    pool_bs_agent_id = getattr(pool, 'bs_agent_id', None)
-    if pool_bs_agent_id is not None and pool_bs_agent_id != bs_agent_id:
+    pool_bs_ids = pool_bs_agent_ids(pool)
+    if pool_bs_ids and pool_bs_ids != bs_agent_ids:
         raise ValueError('experience pool base station id does not match the environment')
     by_episode = _episode_entries(pool)
     episode_ids = sorted(by_episode)

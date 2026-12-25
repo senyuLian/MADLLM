@@ -14,7 +14,7 @@ from plm_special.generalization import EvaluationMapping
 from run_plm import _experiment_name, load_model, save_model
 
 
-def _policy(max_ep_len, rank=2):
+def _policy(max_ep_len, rank=2, **kwargs):
     config = GPT2Config(
         vocab_size=32,
         n_positions=32,
@@ -34,6 +34,7 @@ def _policy(max_ep_len, rank=2):
         max_length=1,
         max_ep_len=max_ep_len,
         device='cpu',
+        **kwargs,
     )
 
 
@@ -230,6 +231,39 @@ def test_serial_generalization_maps_only_embedding_inputs():
     assert ids == [0, 2.5, 4]
     assert steps == [0, 50, 89]
     assert policy.embed_timestep.num_embeddings == 90
+
+
+def test_serial_generalization_maps_all_bs_agents_to_training_bs_embedding():
+    policy = _policy(max_ep_len=89, rank=-1, num_agents=6, bs_agent_ids=(5,)).eval()
+    policy.num_agents = 9  # 7 个评估客户端 + 2 个基站智能体
+    # 评估运行时按场景的真实基站编号更新角色, 与 run_plm 中的动态布局一致。
+    policy.bs_agent_ids = (7, 8)
+    policy.bs_agent_id = 7
+    mapping = EvaluationMapping(5, 90, 89, 7, 90, 1.0, train_bs=1, bs_num=2)
+    assert [mapping.agent_feature(i) for i in range(7)] == pytest.approx(
+        [4 * i / 6 for i in range(7)]
+    )
+    assert mapping.agent_feature(7) == mapping.agent_feature(8) == 5
+
+    ids = []
+    policy.embed_agent_id.register_forward_pre_hook(
+        lambda _module, value: ids.append(value[0].item())
+    )
+    with torch.no_grad():
+        for agent_id in (7, 8):
+            assert policy.sample(
+                agent_id, 0.0, torch.zeros(1, 1, 24), target_return=0.1,
+                timestep=0, forced_action=0, eval_mapping=mapping,
+            ) == 0
+    assert ids == [5, 5]
+
+
+def test_evaluation_mapping_rejects_bs_agents_without_trained_bs():
+    mapping = EvaluationMapping(5, 90, 89, 7, 90, 1.0, train_bs=0)
+    with pytest.raises(ValueError, match='base station'):
+        mapping.agent_feature(7)
+    with pytest.raises(ValueError, match='train_bs'):
+        EvaluationMapping(5, 90, 89, 7, 90, 1.0, train_bs=-1)
 
 
 def test_joint_full_checkpoint_preserves_parallel_action_modules(tmp_path):

@@ -152,7 +152,7 @@ def profile_arguments(path, defaults):
         option = '--' + name.replace('_', '-')
         if value is None and defaults[name] is None:
             continue
-        if name in {'eval_clients', 'eval_horizon', 'eval_seeds'}:
+        if name in {'eval_clients', 'eval_horizon', 'eval_bs', 'eval_seeds'}:
             values = value if isinstance(value, list) else [value]
             if not values or any(type(item) is not int for item in values):
                 raise ValueError(f'{name} must be an integer or a nonempty list of integers')

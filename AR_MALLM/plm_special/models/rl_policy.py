@@ -1,3 +1,4 @@
+import numbers
 import random
 import numpy as np
 import torch
@@ -5,6 +6,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from collections import deque
+from contextlib import contextmanager
 
 from AR_env.BaseStation import BS_ACTION_COUNT
 from plm_special.models.state_encoder import BaseStationObsEncoder
@@ -58,24 +60,43 @@ class OfflineRLPolicy(nn.Module):
             use_pre_r=True,
             num_agents=5,
             bs_agent_id=None,
+            bs_agent_ids=None,
             **kwargs
     ):
         super().__init__()
-        
+
         if device_out is None:
             device_out = device
         if num_agents <= 0:
             raise ValueError('num_agents must be positive')
         if max_length is not None and max_length <= 0:
             raise ValueError('max_length must be positive when provided')
-        if bs_agent_id is not None:
-            if not 0 <= bs_agent_id < num_agents:
+        if bs_agent_ids is None:
+            bs_ids = () if bs_agent_id is None else (bs_agent_id,)
+        else:
+            if isinstance(bs_agent_ids, (str, bytes, numbers.Integral)):
+                raise ValueError('bs_agent_ids must be an iterable of policy agent ids')
+            bs_ids = tuple(bs_agent_ids)
+        validated = []
+        for agent_id in bs_ids:
+            if (
+                isinstance(agent_id, bool)
+                or not isinstance(agent_id, numbers.Integral)
+                or not 0 <= int(agent_id) < num_agents
+            ):
                 raise ValueError('bs_agent_id must be a valid policy agent id')
-            if bitrate_levels != BS_ACTION_COUNT + 1:
-                raise ValueError('the base station policy requires a 16-class action space')
+            validated.append(int(agent_id))
+        if len(set(validated)) != len(validated):
+            raise ValueError('bs_agent_ids must be unique')
+        if validated and bitrate_levels != BS_ACTION_COUNT + 1:
+            raise ValueError('the base station policy requires a 16-class action space')
+        bs_ids = tuple(sorted(validated))
 
         self.num_agents = num_agents
-        self.bs_agent_id = bs_agent_id
+        self.bs_agent_ids = bs_ids
+        # 兼容单基站属性/调用方
+        self.bs_agent_id = bs_ids[0] if bs_ids else None
+        self._eval_generators = None
         self.max_ep_len = max_ep_len
         self.bitrate_levels = bitrate_levels
         self.max_length = max_length
@@ -113,7 +134,7 @@ class OfflineRLPolicy(nn.Module):
         self.action_head = nn.Linear(plm_embed_size, bitrate_levels).to(device_out)
         self.bs_state_encoder = None
         self.bs_action_head = None
-        if bs_agent_id is not None:
+        if bs_ids:
             self.bs_state_encoder = BaseStationObsEncoder(
                 n_obs=state_encoder.n_obs, n_action=bitrate_levels, embed_dim=state_feature_dim,
             ).to(device)
@@ -152,12 +173,19 @@ class OfflineRLPolicy(nn.Module):
         ]
         self.modules_except_plm = nn.ModuleList([m for m in module_list if m is not None])
 
+    def _bs_mask(self, agent_ids, device):
+        agent_ids = torch.as_tensor(agent_ids, device=device)
+        if not self.bs_agent_ids:
+            return torch.zeros_like(agent_ids, dtype=torch.bool)
+        bs_ids = torch.as_tensor(self.bs_agent_ids, dtype=torch.long, device=device)
+        return torch.isin(agent_ids.to(dtype=torch.long), bs_ids)
+
     def _encode_states(self, states, agent_ids):
         user_features = self.state_encoder(states)
         if self.bs_state_encoder is None:
             return user_features
 
-        is_bs = (torch.as_tensor(agent_ids, device=states.device) == self.bs_agent_id).unsqueeze(-1)
+        is_bs = self._bs_mask(agent_ids, states.device).unsqueeze(-1)
         return tuple(
             torch.where(is_bs, bs_feature, user_feature)
             for bs_feature, user_feature in zip(self.bs_state_encoder(states), user_features)
@@ -165,9 +193,9 @@ class OfflineRLPolicy(nn.Module):
 
     def _legal_actions(self, agent_ids, device):
         actions = torch.arange(self.bitrate_levels, device=device)
-        if self.bs_agent_id is None:
+        if not self.bs_agent_ids:
             return actions > 0
-        is_bs = (torch.as_tensor(agent_ids, device=device) == self.bs_agent_id).unsqueeze(-1)
+        is_bs = self._bs_mask(agent_ids, device).unsqueeze(-1)
         return torch.where(is_bs, actions < BS_ACTION_COUNT, actions > 0)
 
     def _action_logits(self, hidden_states, agent_ids):
@@ -176,7 +204,7 @@ class OfflineRLPolicy(nn.Module):
             return user_logits
 
         agent_ids = torch.as_tensor(agent_ids, device=user_logits.device)
-        is_bs = (agent_ids == self.bs_agent_id).unsqueeze(-1)
+        is_bs = self._bs_mask(agent_ids, user_logits.device).unsqueeze(-1)
         logits = torch.where(is_bs, self.bs_action_head(hidden_states), user_logits)
         return logits.masked_fill(~self._legal_actions(agent_ids, logits.device), -torch.inf)
 
@@ -417,6 +445,20 @@ class OfflineRLPolicy(nn.Module):
     def clear_dq(self):
         self.history_dq.clear()
 
+    @contextmanager
+    def evaluation_action_streams(self, seed):
+        """Use the HCOMA evaluation seeds for the two roles, scoped to one episode."""
+        mask = (1 << 63) - 1
+        previous = self._eval_generators
+        self._eval_generators = (
+            torch.Generator(device='cpu').manual_seed(int(seed) & mask),
+            torch.Generator(device='cpu').manual_seed((int(seed) ^ 0x5DEECE66D) & mask),
+        )
+        try:
+            yield
+        finally:
+            self._eval_generators = previous
+
     def _sample(self, logits, agent_id=-1, avail_actions=None, forced_action=None):
         flat_logits = logits.detach().reshape(-1).float()
         mask = self._legal_actions(agent_id, flat_logits.device)
@@ -434,6 +476,13 @@ class OfflineRLPolicy(nn.Module):
         valid_actions = mask.nonzero(as_tuple=True)[0]
         if valid_actions.numel() == 0:
             raise ValueError(f'no action is available for active agent {agent_id}')
+        if self._eval_generators is not None:
+            client_generator, bs_generator = self._eval_generators
+            generator = bs_generator if agent_id in self.bs_agent_ids else client_generator
+            probabilities = F.softmax(flat_logits.masked_fill(~mask, -torch.inf), dim=-1).cpu()
+            action = torch.multinomial(probabilities, 1, replacement=True, generator=generator).item()
+            return action, probabilities[action].log().item()
+
         probabilities = F.softmax(flat_logits[valid_actions], dim=-1).cpu().numpy()
         index = random.choices(range(probabilities.size), weights=probabilities)[0]
         return int(valid_actions[index]), np.log(probabilities[index])

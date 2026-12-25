@@ -317,10 +317,45 @@ def test_frozen_grid_keeps_baseline_and_reuses_one_checkpoint(tmp_path, monkeypa
     assert float(reference_row['qos_change_pct']) == 0
 
 
+def test_generalization_defaults_match_baseline_sweeps(capsys):
+    run(parse_args(['--print-config', '--bs-agent', '--eval-bs', '1', '2', '3']))
+    cases = json.loads(capsys.readouterr().out)['evaluations']
+    assert len(cases) == 18
+    for count in (1, 2, 3):
+        group = [case for case in cases if case['bs_num'] == count]
+        assert [case['seed'] for case in group] == list(range(100003, 100009))
+        assert all(case['gpu_num'] == count and case['n_agent'] == 5 + count for case in group)
+
+    run(parse_args(['--print-config', '--bs-agent', '--eval-bs', '1', '2', '3', '--seed', '100003']))
+    cases = json.loads(capsys.readouterr().out)['evaluations']
+    assert [case['bs_num'] for case in cases] == [1, 2, 3]
+
+    run(parse_args(['--print-config', '--eval-seeds', '7']))
+    cases = json.loads(capsys.readouterr().out)['evaluations']
+    assert len(cases) == 7
+    assert sum(case['clients'] == 5 and case['horizon'] == 90 for case in cases) == 1
+    assert all(case['clients'] == 5 or case['horizon'] == 90 for case in cases)
+
+
+@pytest.mark.parametrize('joint,filename', [
+    (False, 'training_data_base_station_bs2.pkl'),
+    (True, 'training_data_base_station_bs2_joint.pkl'),
+])
+def test_multi_station_uses_collected_pool_by_default(tmp_path, joint, filename):
+    scene = get_config(cfg._module_dir / 'config.json')
+    scene['AR_env_config'].update(BS_alg='rl', bs_num=2)
+    path = write_json(tmp_path / 'scene.json', scene)
+    args = parse_args(['--print-config', '--env-config', str(path), '--joint' if joint else '--no-joint'])
+    _resolve_experiment(args)
+    assert Path(args.exp_pool_path).name == filename
+
+
 @pytest.mark.parametrize('arguments', [
     ['--adapt', '--eval-clients', '3'],
     ['--test', '--eval-horizon', '0'],
     ['--test', '--eval-clients', '7', '7'],
+    ['--test', '--eval-bs', '0'],
+    ['--test', '--eval-bs', '2', '2'],
 ])
 def test_invalid_generalization_requests_are_rejected(arguments):
     with pytest.raises(SystemExit):
@@ -410,3 +445,111 @@ def test_base_station_trains_and_evaluates(tmp_path, output_dirs, monkeypatch, j
     decisions = json.loads((result / 'base_station_actions.json').read_text(encoding='utf-8'))
     assert [decision['step'] for decision in decisions] == list(range(9))
     assert all(0 <= decision['action'] <= 14 for decision in decisions)
+
+
+@pytest.mark.parametrize('joint', [False, True])
+def test_frozen_bs_policy_zero_shot_evaluates_multiple_base_stations(tmp_path, monkeypatch, joint):
+    import run_plm
+
+    _install_tiny_backbone(tmp_path, monkeypatch, n_positions=256)
+    scene = get_config(cfg._module_dir / 'config.json')
+    scene['AR_env_config'].update(
+        BS_alg='rl', user_arrive_time=[0, 1000, 2000, 3000, 4000], user_active_time=5,
+        sys_active_time=9,
+    )
+    scene['RL_config']['max_seq_length'] = 9
+    records = collect_base_station_records(scene, num_episodes=1, seed=0)
+    data = build_joint_experience_data(records, scene) if joint else build_experience_pool(records, bs_agent_id=5)
+    scene_path = write_json(tmp_path / 'scene.json', scene)
+    pool_path = tmp_path / 'pool.pkl'
+    with pool_path.open('wb') as file:
+        pickle.dump(data, file)
+
+    reference = tmp_path / 'reference'
+    checkpoint = tmp_path / 'run' / 'early_stop_-1_best_model'
+    args = parse_args([
+        '--test', '--joint' if joint else '--no-joint', '--bs-agent', '--device', 'cpu',
+        '--env-config', str(scene_path), '--exp-pool-path', str(pool_path),
+        '--model-dir', str(checkpoint), '--result-dir', str(reference), '--seed', '7',
+        '--plm-size', 'small', '--rank', '-1', '--w', '2', '--state-feature-dim', '4',
+        '--penalty', '0',
+    ])
+    policy, model_info = run_plm._build_policy(
+        args, _resolve_experiment(args), max_ep_len=8,
+    )
+    assert model_info['bs_agent_ids'] == [5]
+    assert model_info['bs_num'] == 1
+    # With fixed probabilities the only source of a changed client action is the sampling stream.
+    with torch.no_grad():
+        for head in (policy.action_head, policy.bs_action_head):
+            head.weight.zero_()
+            head.bias.zero_()
+    run_plm.save_model(args, policy, checkpoint)
+    run(args)
+    source = json.loads((reference / 'resolved_eval_config.json').read_text(encoding='utf-8'))
+    write_json(checkpoint.parent / 'resolved_config.json', {**source, 'phase': 'train'})
+
+    profile = write_json(tmp_path / 'grid.json', {
+        'train_snapshot': 'run/resolved_config.json', 'device': 'cpu',
+        'result_dir': 'grid', 'eval_clients': [5], 'eval_horizon': [9],
+        'eval_bs': [1, 2, 3], 'eval_seeds': [7],
+    })
+    loads = []
+    load_model = run_plm.load_model
+
+    def record_load(*load_args, **kwargs):
+        loads.append(load_args[2])
+        return load_model(*load_args, **kwargs)
+
+    monkeypatch.setattr(run_plm, 'load_model', record_load)
+    monkeypatch.setattr(run_plm, '_load_dataset', lambda *_: pytest.fail(
+        'snapshot should supply the statistics'
+    ))
+    run(parse_args(['--test', '--config', str(profile)]))
+    assert loads == [checkpoint]
+
+    grid = tmp_path / 'grid'
+    client_actions = []
+    for bs_num in (1, 2, 3):
+        name = 'clients_5_horizon_9' if bs_num == 1 else f'clients_5_bs_{bs_num}_horizon_9'
+        directory = grid / name / 'seed_7'
+        metrics = json.loads((directory / 'evaluation_metrics.json').read_text(encoding='utf-8'))
+        assert metrics['decision_steps'] == 9
+        assert np.isfinite(metrics['qos_per_active_client_second'])
+        snapshot = json.loads((directory / 'resolved_eval_config.json').read_text(encoding='utf-8'))
+        assert snapshot['generalization']['train_bs'] == 1
+        assert snapshot['generalization']['bs_num'] == bs_num
+        assert snapshot['generalization']['agent_id_features'] == [0, 1, 2, 3, 4] + [5] * bs_num
+        assert snapshot['model']['bs_agent_ids'] == [5 + i for i in range(bs_num)]
+        assert snapshot['model']['bs_num'] == bs_num
+        assert snapshot['environment']['AR_env_config']['bs_num'] == bs_num
+        assert snapshot['environment']['AR_env_config']['gpu_num'] == bs_num
+        assert snapshot['environment']['env_config'] == {
+            'n_agent': 5 + bs_num,
+            'n_state': 24 * (5 + bs_num) + 2 * 5,
+        }
+        decisions = json.loads(
+            (directory / 'base_station_actions.json').read_text(encoding='utf-8')
+        )
+        assert len(decisions) == bs_num * 9
+        assert {item['bs_idx'] for item in decisions} == set(range(bs_num))
+        assert {item['agent_id'] for item in decisions} == {
+            5 + i for i in range(bs_num)
+        }
+        assert all(0 <= item['action'] <= 14 for item in decisions)
+        actions = np.loadtxt(directory / 'actions', dtype=int)
+        assert actions.shape == (9, 5 + bs_num)
+        assert [(item['bs_idx'], item['step']) for item in decisions] == [
+            (i, t) for i in range(bs_num) for t in range(9)
+        ]
+        assert all(item['action'] == actions[item['step'], item['agent_id']] for item in decisions)
+        client_actions.append(actions[:, :5])
+    np.testing.assert_array_equal(client_actions[0], client_actions[1])
+    np.testing.assert_array_equal(client_actions[0], client_actions[2])
+
+    with (grid / 'generalization_summary.csv').open(encoding='utf-8') as file:
+        rows = list(csv.DictReader(file))
+    assert len(rows) == 3
+    assert {row['bs_num'] for row in rows} == {'1', '2', '3'}
+    reference_row = next(row for row in rows if row['bs_num'] == '1')
+    assert float(reference_row['qos_change_pct']) == 0

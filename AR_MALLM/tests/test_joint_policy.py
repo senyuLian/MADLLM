@@ -13,7 +13,7 @@ from plm_special.models.state_encoder import UserObsEncoder
 from plm_special.trainer import Trainer
 
 
-def _policy(policy_type=JointOfflineRLPolicy, num_agents=5, bs_agent_id=None):
+def _policy(policy_type=JointOfflineRLPolicy, num_agents=5, bs_agent_id=None, bs_agent_ids=None):
     plm = GPT2Model(GPT2Config(
         vocab_size=32,
         n_positions=256,
@@ -33,6 +33,7 @@ def _policy(policy_type=JointOfflineRLPolicy, num_agents=5, bs_agent_id=None):
         device='cpu',
         num_agents=num_agents,
         bs_agent_id=bs_agent_id,
+        bs_agent_ids=bs_agent_ids,
     )
 
 
@@ -119,6 +120,55 @@ def test_policy_respects_base_station_and_client_action_masks(policy_type):
         available[0, 15] = False
         available[1, 0] = False
         assert sample(1) == [8, 2]
+
+
+@pytest.mark.parametrize('policy_type', [OfflineRLPolicy, JointOfflineRLPolicy])
+def test_policy_respects_multiple_base_station_action_masks(policy_type):
+    model = _policy(policy_type, num_agents=4, bs_agent_ids=[2, 3]).eval()
+    assert model.bs_agent_ids == (2, 3)
+    assert model.bs_agent_id == 2
+    assert model.bs_state_encoder is not None and model.bs_action_head is not None
+
+    legal = model._legal_actions(torch.tensor([0, 1, 2, 3]), 'cpu')
+    assert legal[:2, 0].eq(False).all() and legal[:2, 15].all()
+    assert legal[2:, 0].all() and legal[2:, 15].eq(False).all()
+
+    states = torch.zeros(4, 24)
+    available = np.ones((4, 16), dtype=bool)
+
+    def sample(timestep):
+        if policy_type is JointOfflineRLPolicy:
+            return model.sample_joint(
+                states, [True] * 4, 0.0, timestep, avail_actions=available,
+            ).tolist()
+        return [
+            model.sample(agent_id, 0.0, states[agent_id].reshape(1, 1, 24), 0.0,
+                         timestep, avail_actions=available[agent_id])
+            for agent_id in range(4)
+        ]
+
+    with torch.no_grad():
+        for head in (model.action_head, model.bs_action_head):
+            head.weight.zero_()
+            head.bias.fill_(-200)
+        model.action_head.bias[[0, 15, 8]] = torch.tensor([200.0, 100.0, 0.0])
+        model.bs_action_head.bias[[15, 0, 2]] = torch.tensor([200.0, 100.0, 0.0])
+        assert sample(0) == [15, 15, 0, 0]
+
+        available[0, 15] = False
+        available[2:, 0] = False
+        assert sample(1) == [8, 15, 2, 2]
+
+
+def test_policy_validates_base_station_agent_ids():
+    with pytest.raises(ValueError, match='valid policy agent id'):
+        _policy(num_agents=4, bs_agent_id=4)
+    with pytest.raises(ValueError, match='unique'):
+        _policy(num_agents=4, bs_agent_ids=[2, 2])
+    with pytest.raises(ValueError, match='iterable'):
+        _policy(num_agents=4, bs_agent_ids=2)
+    with pytest.raises(ValueError, match='bs_agent_id'):
+        _policy(num_agents=4, bs_agent_ids=[True])
 
 
 def test_joint_forward_handles_multiple_environment_steps():

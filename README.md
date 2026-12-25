@@ -339,9 +339,17 @@ python run_plm.py --test --exp-pool-path artifacts/exp_pools/exp_pool.pkl --plm-
 python AR_MALLM/run_plm.py --test --train-snapshot path/to/run/resolved_config.json --eval-clients 7 --eval-horizon 180 --seed 100003 --device cuda:0 --result-dir AR_MALLM/artifacts/results/clients7_180s
 ```
 
-`--eval-clients` 和 `--eval-horizon` 各自接受一个或多个整数。省略其中一个时沿用训练值。任务时长以秒为单位，每秒决策一次。`--eval-seeds` 为所有场景指定同一组种子，省略时使用 `--seed`。这些选项只用于 `--test` 或 `--print-config`。指定 `--model-dir` 时，程序也会在检查点的上一级和上两级目录查找 `resolved_config.json`。
+`--eval-clients`、`--eval-horizon` 和 `--eval-bs` 各自接受一个或多个整数。指定任一维度时，其余维度沿用训练值，多个列表按笛卡尔积组合。每秒决策一次。默认每个场景使用基线的 6 个种子 `100003` 到 `100008`。用 `--eval-seeds` 指定一组种子，或用 `--seed` 指定单个种子。提供 `--eval-seeds` 时优先使用该列表。
 
-预设 [generalization.json](AR_MALLM/experiments/generalization.json) 组合了 4 种客户端数、4 种时长和 6 个种子。第一条命令只预览配置，第二条命令加载一次权重，运行 96 次独立评估。
+只指定 `--train-snapshot` 时，程序按基线分别改变客户端数和任务时长，共用训练场景作为参照。对 5 客户端、90 秒的训练场景，默认得到 7 个场景、42 局。指定 `--model-dir` 时，程序也会在检查点的上一级和上两级目录查找 `resolved_config.json`。
+
+基站数量实验使用带基站策略的检查点（`BS_alg=rl`）。以下命令固定训练时的客户端数和任务时长，在 1、2、3 个基站上分别使用 6 个种子，共 18 局。启发式模式（`new_heur_inter`）固定为 1 座物理基站。
+
+```bash
+python AR_MALLM/run_plm.py --test --train-snapshot path/to/run/resolved_config.json --eval-bs 1 2 3 --device cuda:0 --result-dir AR_MALLM/artifacts/results/generalization_bs
+```
+
+预设 [generalization.json](AR_MALLM/experiments/generalization.json) 组合了 4 种客户端数、4 种时长和 6 个种子。第一条命令只预览配置，第二条命令加载一次权重，运行 96 次独立评估。对基站策略再指定 `--eval-bs 1 2 3` 时共 288 局。
 
 ```bash
 python AR_MALLM/run_plm.py --config AR_MALLM/experiments/generalization.json --train-snapshot path/to/run/resolved_config.json --print-config
@@ -353,8 +361,14 @@ python AR_MALLM/run_plm.py --test --config AR_MALLM/experiments/generalization.j
 - 对于任务长度 `T`，最后一个客户端的到达时间为 `A = round(40 × T / 90)` 秒。各客户端均匀分布在 `0–A` 秒，按秒取整，每人活跃 `T − A` 秒。单客户端在第 0 秒到达。
 - 当客户端数 `N > 5` 时，将编号 `i` 的嵌入输入映射为 `4 × i / (N − 1)`。环境、动作掩码和串行策略的 `pre_r` 使用真实编号。
 - 位置嵌入索引为 `round(89 × t / (T − 1))`，单步任务取 0。检查点按原有尺寸加载。目标回报初值沿用训练设置，`gamma=1` 时每次扣减已结算的归一化奖励乘以 `90 / T`。
+- 客户端按请求完成时间统计最近两个 1 秒窗口的延迟和 QoS。调度后仍在处理的请求到实际完成时才进入观测。串行和联合策略在基站评估中分别为客户端和基站设置随机数流。
+- 多基站共享一个请求队列，每站控制一块 GPU，共用基站观测编码器和动作头。训练时只有一站时，所有评估基站共享这一身份。训练时有多站时，评估站点按顺序沿用训练身份，超过训练数量时在训练身份区间内线性插值。
 
-单次评估直接写入指定的 `--result-dir`。批量评估按 `clients_<N>_horizon_<T>/seed_<seed>/` 保存配置、动作记录、逐步团队奖励 `team_rewards` 和 `evaluation_metrics.json`。根目录的 `generalization_summary.csv` 给出每个场景的跨种子均值和标准差。包含训练场景时，表中还会计算相对该场景的指标差值和 QoS 变化百分比。
+单次评估直接写入指定的 `--result-dir`。批量评估按 `clients_<N>_horizon_<T>/seed_<seed>/` 保存结果。基站数偏离训练基准时，场景目录名包含 `_bs_<B>`，例如 `clients_5_bs_2_horizon_90`。
+
+每局的 `actions` 矩阵按决策步排列，列顺序为客户端、基站。`base_station_actions.json` 按基站编号和决策步记录基站动作。`resolved_eval_config.json` 中的 `agent_id_features` 记录各智能体的实际嵌入输入。逐步团队奖励和评估指标分别保存在 `team_rewards` 和 `evaluation_metrics.json`。
+
+根目录的 `generalization_summary.csv` 给出每个场景的跨种子均值和标准差，并包含 `bs_num` 列。包含训练场景时，表中还会计算相对 `(训练客户端数, 训练时长, 训练物理基站数)` 的指标差值和 QoS 变化百分比。
 
 | 指标 | 计算方式 |
 | --- | --- |
@@ -364,7 +378,7 @@ python AR_MALLM/run_plm.py --test --config AR_MALLM/experiments/generalization.j
 
 ### 基站智能体训练与评估
 
-训练和评估时传入 `--bs-agent`，或在场景配置中设置 `AR_env_config.BS_alg` 为 `rl`。默认场景会把基站加入为第六个智能体。它与客户端共用语言模型骨干，使用独立的观测编码器和动作头。基站动作 `0` 为暂停自动调度，`1–14` 为批大小和业务推理模型的组合。基站的无操作记录会参与训练。
+训练和评估时传入 `--bs-agent`，或在场景配置中设置 `AR_env_config.BS_alg` 为 `rl`。默认场景会把一个基站加入为第六个智能体（`AR_env_config.bs_num` 默认为 1，可在配置中增加基站智能体数量）。它与客户端共用语言模型骨干，使用独立的观测编码器和动作头；多个基站共享同一套基站编码器和动作头。基站动作 `0` 为暂停自动调度，`1–14` 为批大小和业务推理模型的组合。基站的无操作记录会参与训练。
 
 以下命令从仓库根目录运行。第一条命令使用基站启发式调度，并从客户端可用动作中均匀采样，用于生成训练起步数据。第二条命令训练一轮，加载保存的检查点并开展整局仿真评估。
 
@@ -394,6 +408,7 @@ python AR_MALLM/run_plm.py --bs-agent --joint --adapt --test --plm-type gpt2 --p
 | `--scale` | `1000` | 训练回报缩放系数 |
 | `--target-return-scale` | `1.0` | 测试初始目标回报相对数据集最大 RTG 的倍数 |
 | `--penalty` | 场景配置值（默认场景为 `0.5`） | 覆盖公平性标准差惩罚系数 |
+| `--eval-bs` | 训练基站数（启发式为 1） | 冻结评估时变化的基站数量列表 |
 | `--use-pre-r` | `1` | 串行模式是否输入 `pre_r`；联合模式始终关闭 |
 | `--num-epochs` | `80` | 训练轮数 |
 | `--batch-size` | `1` | 每批训练窗口数；串行模式固定为 `1`，联合模式支持批处理 |

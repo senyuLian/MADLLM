@@ -10,8 +10,12 @@ import numpy as np
 
 from AR_env.BaseStation import BS_ACTION_COUNT
 from config import cfg
-from plm_special.data.exp_pool import ExperiencePool, validate_base_station_records
-from rw_config import get_bs_agent_id, get_config, resolve_config_path
+from plm_special.data.exp_pool import (
+    ExperiencePool, normalize_bs_agent_ids, validate_base_station_records,
+)
+from rw_config import (
+    apply_agent_layout, get_bs_agent_ids, get_config, resolve_config_path,
+)
 
 
 DECISION_INTERVAL_MS = 1000
@@ -20,9 +24,13 @@ JOINT_OUTPUT_NAME = 'training_data_2000episodes_high_qos_p0_joint.pkl'
 NEW_USER_FORCED_ACTION_STEPS = 2
 
 
-def default_experience_pool_path(joint, bs_agent_id):
+def default_experience_pool_path(joint, bs_agent_id, bs_num=None):
     if bs_agent_id is not None:
-        name = 'training_data_base_station_joint.pkl' if joint else 'training_data_base_station.pkl'
+        suffix = f'_bs{bs_num}' if bs_num is not None and bs_num > 1 else ''
+        name = (
+            f'training_data_base_station{suffix}_joint.pkl'
+            if joint else f'training_data_base_station{suffix}.pkl'
+        )
         return Path(cfg.exp_pools_dir) / name
     return Path(cfg.exp_pools_dir) / JOINT_OUTPUT_NAME if joint else Path(cfg.default_exp_pool_path)
 
@@ -73,8 +81,10 @@ def load_training_records(pattern='training_data*.json'):
     return ordered
 
 
-def populate_missing_pre_r(records, penalty, *, bs_agent_id=None):
+def populate_missing_pre_r(records, penalty, *, bs_agent_id=None, bs_agent_ids=None):
     """Reconstruct the previous-step prefix scores used during inference."""
+    bs_ids = normalize_bs_agent_ids(bs_agent_id, bs_agent_ids)
+    num_clients = bs_ids[0] if bs_ids else None
     grouped = defaultdict(list)
     for record in records:
         grouped[(record.get('episode', 0), record.get('step', 0))].append(record)
@@ -106,7 +116,8 @@ def populate_missing_pre_r(records, penalty, *, bs_agent_id=None):
             if 'pre_r' in record:
                 continue
             agent_id = int(record['agent_id'])
-            prefix_size = agent_id if agent_id == bs_agent_id else agent_id + 1
+            # 所有基站智能体共享全部客户端前缀; 客户端仍使用 0..agent_id 前缀。
+            prefix_size = num_clients if agent_id in bs_ids else agent_id + 1
             prefix = np.asarray(
                 [previous_rewards.get(index, 0.0) for index in range(prefix_size)],
                 dtype=np.float64,
@@ -114,16 +125,17 @@ def populate_missing_pre_r(records, penalty, *, bs_agent_id=None):
             record['pre_r'] = float(prefix.mean() - penalty * prefix.std())
 
 
-def build_experience_pool(records, penalty=cfg.penalty, *, bs_agent_id=None):
+def build_experience_pool(records, penalty=cfg.penalty, *, bs_agent_id=None, bs_agent_ids=None):
+    bs_ids = normalize_bs_agent_ids(bs_agent_id, bs_agent_ids)
     records = [
         dict(record) for record in records
-        if bs_agent_id is None or record.get('agent_active', True)
+        if not bs_ids or record.get('agent_active', True)
     ]
     if not records:
         raise ValueError('cannot build an experience pool from no records')
 
-    populate_missing_pre_r(records, penalty, bs_agent_id=bs_agent_id)
-    pool = ExperiencePool(bs_agent_id=bs_agent_id)
+    populate_missing_pre_r(records, penalty, bs_agent_ids=bs_ids or None)
+    pool = ExperiencePool(bs_agent_ids=bs_ids or None)
 
     required = {'agent_id', 'obs', 'agent_action', 'reward'}
     for index, record in enumerate(records):
@@ -145,8 +157,8 @@ def build_experience_pool(records, penalty=cfg.penalty, *, bs_agent_id=None):
             episode_id=episode_id,
             timestep=record.get('step'),
         )
-    if bs_agent_id is not None:
-        validate_base_station_records(pool, bs_agent_id)
+    if bs_ids:
+        validate_base_station_records(pool, bs_agent_ids=bs_ids)
     return pool
 
 
@@ -157,9 +169,10 @@ def build_joint_experience_data(records, config):
 
     scene = config['AR_env_config']
     num_clients = _require_integer(scene['max_user_num'], 'max_user_num')
-    bs_agent_id = num_clients if get_bs_agent_id(config) is not None else None
-    num_agents = num_clients + int(bs_agent_id is not None)
-    if bs_agent_id is None and _require_integer(config['env_config']['n_agent'], 'n_agent') != num_clients:
+    bs_agent_ids = get_bs_agent_ids(config)
+    bs_agent_id_set = set(bs_agent_ids)
+    num_agents = num_clients + len(bs_agent_ids)
+    if not bs_agent_ids and _require_integer(config['env_config']['n_agent'], 'n_agent') != num_clients:
         raise ValueError('env_config.n_agent must match AR_env_config.max_user_num')
 
     num_actions = _require_integer(config['agent_config']['n_action'], 'n_action')
@@ -255,8 +268,8 @@ def build_joint_experience_data(records, config):
                 for agent_id, arrival_step in enumerate(arrival_steps)
                 if arrival_step <= timestep < min(arrival_step + active_steps, num_steps)
             }
-            if bs_agent_id is not None:
-                expected_agents.add(bs_agent_id)
+            if bs_agent_ids:
+                expected_agents.update(bs_agent_ids)
             if not expected_agents:
                 raise ValueError(
                     f'configuration has no active clients at timestep {timestep}; '
@@ -291,9 +304,10 @@ def build_joint_experience_data(records, config):
                     record['agent_action'],
                     f'episode {episode_id} step {timestep} agent {agent_id} action',
                 )
-                lower, upper = (0, BS_ACTION_COUNT) if agent_id == bs_agent_id else (1, num_actions)
+                is_bs_agent = agent_id in bs_agent_id_set
+                lower, upper = (0, BS_ACTION_COUNT) if is_bs_agent else (1, num_actions)
                 if not lower <= action < upper:
-                    role = 'base station' if agent_id == bs_agent_id else 'active client'
+                    role = 'base station' if is_bs_agent else 'active client'
                     raise ValueError(
                         f'{role} actions must be in [{lower}, {upper - 1}], got {action}'
                     )
@@ -340,7 +354,9 @@ def build_joint_experience_data(records, config):
             'num_episodes': len(episodes),
             'num_steps': num_steps,
             'num_agents': num_agents,
-            'bs_agent_id': bs_agent_id,
+            'bs_agent_id': bs_agent_ids[0] if bs_agent_ids else None,
+            'bs_agent_ids': bs_agent_ids,
+            'bs_num': len(bs_agent_ids),
             'num_actions': num_actions,
             'state_dim': state_dim,
             'arrival_steps': arrival_steps,
@@ -365,7 +381,9 @@ class _BaseStationCollectionController:
         for client_id in range(env.max_user_num):
             actions[0, client_id] = self.rng.choice(np.flatnonzero(available[client_id]))
         size_log, model = env.get_heuristic_bs_config(a=0.4, k=0.8)
-        actions[0, env.bs_agent_id] = 1 + 2 * size_log + model
+        bs_action = 1 + 2 * size_log + model
+        for agent_id in env.bs_agent_ids:
+            actions[0, agent_id] = bs_action
         return actions
 
 
@@ -373,7 +391,7 @@ def collect_base_station_records(config, num_episodes, seed):
     """Collect heuristic base station and exploratory client decisions."""
     from AR_env.episode_runner_rl import EpisodeRunner
 
-    if get_bs_agent_id(config) is None or num_episodes <= 0:
+    if not get_bs_agent_ids(config) or num_episodes <= 0:
         raise ValueError('collection requires BS_alg=rl and a positive episode count')
     runner = EpisodeRunner(config)
     runner.setup(_BaseStationCollectionController(runner, seed))
@@ -441,26 +459,30 @@ def main():
     scene = config['AR_env_config']
     if args.bs_agent:
         scene['BS_alg'] = 'rl'
-    bs_agent_id = get_bs_agent_id(config)
     if args.penalty is not None:
         if not np.isfinite(args.penalty) or args.penalty < 0:
             parser.error('--penalty must be finite and nonnegative')
         scene['penalty'] = args.penalty
+    apply_agent_layout(config)
+    bs_agent_ids = get_bs_agent_ids(config)
+    bs_agent_id = bs_agent_ids[0] if bs_agent_ids else None
 
-    output_path = Path(args.output) if args.output else default_experience_pool_path(args.joint, bs_agent_id)
+    output_path = Path(args.output) if args.output else default_experience_pool_path(
+        args.joint, bs_agent_id, len(bs_agent_ids)
+    )
     overwrite = args.overwrite or (not args.joint and bs_agent_id is None)
     if output_path.exists() and not overwrite:
         raise FileExistsError(f'{output_path} already exists; pass --overwrite to replace it')
 
     if args.collect_episodes is not None:
-        if bs_agent_id is None or args.collect_episodes <= 0:
+        if not bs_agent_ids or args.collect_episodes <= 0:
             parser.error('--collect-episodes requires a positive count and --bs-agent or BS_alg=rl')
         if 'user_band_trace_path' in scene:
             trace_path = config_path.parent / scene['user_band_trace_path']
             scene['user_band_trace_path'] = str(trace_path.resolve()) + os.sep
         records = collect_base_station_records(config, args.collect_episodes, args.seed)
     else:
-        if bs_agent_id is not None and args.input_pattern is None:
+        if bs_agent_ids and args.input_pattern is None:
             parser.error('provide --input-pattern for base station trajectories or use --collect-episodes')
         default_input = str(Path(cfg.exp_pools_dir) / JOINT_SOURCE_NAME) if args.joint else 'training_data*.json'
         records = load_training_records(args.input_pattern or default_input)
@@ -469,7 +491,9 @@ def main():
         data = build_joint_experience_data(records, config)
         save_joint_experience_data(data, output_path, overwrite=overwrite)
     else:
-        pool = build_experience_pool(records, penalty=scene['penalty'], bs_agent_id=bs_agent_id)
+        pool = build_experience_pool(
+            records, penalty=scene['penalty'], bs_agent_ids=bs_agent_ids or None,
+        )
         save_experience_pool(pool, output_path, overwrite=overwrite)
 
 

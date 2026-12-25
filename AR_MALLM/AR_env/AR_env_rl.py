@@ -1,4 +1,4 @@
-"""AR/MEC simulation aligned with COMA-AR-5-FINAL (56d4db0)."""
+"""AR/MEC simulation aligned with COMA-AR-5-FINAL (2bbcb5f)."""
 
 from .User import User, ObT, update_time
 from .BaseStation import BS_ACTION_COUNT, BaseStation, Batch
@@ -8,7 +8,19 @@ import math
 from .assist_func import one_hot
 import copy
 from collections import defaultdict
-from rw_config import get_bs_agent_id
+from rw_config import get_bs_agent_ids
+
+
+def normalize_user_window(obs):
+    """Scale the two delay, upload and QoS windows for the 24-feature observation."""
+    return (
+        obs[0] / 2000,
+        (obs[1] - 2.4) / (240 - 2.4) if obs[1] != 0 else 0,
+        obs[2] / 2000,
+        (obs[3] - 2.4) / (240 - 2.4) if obs[3] != 0 else 0,
+        obs[4] / 60,
+        obs[5] / 60,
+    )
 
 
 class Env(object):
@@ -25,7 +37,6 @@ class Env(object):
         self.max_user_num = config['AR_env_config']['max_user_num']  # 最大用户数量
         self.user_active_flag = np.zeros([self.max_t_ep, self.max_user_num])
 
-        self.BaseStation = BaseStation()
         self.bs_alg_name = config['AR_env_config']['BS_alg']
         self.query_arrival_time_list = []  # 记录所有请求到达时间
         self.sys_time = 0  # 系统时间，单位ObT
@@ -33,13 +44,19 @@ class Env(object):
         self.n_action = config['agent_config']['n_action']
         self.n_obs = config['agent_config']['n_obs']
 
-        # 基站作为一个异构智能体加入: 用户下标 0..max_user_num-1, 基站下标 max_user_num
+        # 基站作为异构智能体加入: 用户下标 0..max_user_num-1,
+        # 基站下标 max_user_num..max_user_num+bs_num-1.
         # 原 COMA 训练方式 (BS_alg='new_heur_inter') 下不启用基站智能体, agent 数量仍为 max_user_num
-        self.bs_agent_id = get_bs_agent_id(config)
-        self.use_bs_agent = self.bs_agent_id is not None
-        self.n_agent = self.max_user_num + 1 if self.use_bs_agent else self.max_user_num
-        self.last_bs_action = 0  # 基站上一步动作, 0 为 noop, 1..14 为 (size_log, model)
-        self.bs_schedule_config = None  # 基站当前生效的调度配置 (size_log, model), None 表示 noop
+        self.bs_agent_ids = get_bs_agent_ids(config)
+        self.bs_agent_id = self.bs_agent_ids[0] if self.bs_agent_ids else None  # 兼容单基站调用方
+        self.use_bs_agent = bool(self.bs_agent_ids)
+        self.bs_num = len(self.bs_agent_ids)
+        self.n_agent = self.max_user_num + self.bs_num
+        self.decision_actions = np.zeros((self.max_t_ep, self.n_agent), dtype=np.int64)
+        # 方案 A: 多个基站智能体共享同一个请求队列, 每个智能体控制集群中的一个 GPU
+        self.BaseStation = BaseStation(gpu_num=max(self.bs_num, 1))
+        self.last_bs_action = [0] * self.bs_num  # 各基站上一步动作, 0 为 noop, 1..14 为 (size_log, model)
+        self.bs_schedule_config = [None] * self.bs_num  # 各基站当前生效的调度配置 (size_log, model), None 表示 noop
         self.bs_action_history = []
 
         self.Qos_memory = []  # 保存请求的用户以及QoS
@@ -163,7 +180,7 @@ class Env(object):
     def get_agent_active_mask(self):
         active = [user.active_flag and not user.stop_flag for user in self.Users]
         if self.use_bs_agent:
-            active.append(True)
+            active.extend([True] * self.bs_num)
         return np.asarray(active, dtype=bool)
 
     def get_decision_avail_actions(self):
@@ -193,6 +210,7 @@ class Env(object):
         available = self.get_decision_avail_actions()
         if not np.asarray(available)[np.arange(self.n_agent), actions].all():
             raise ValueError(f'unavailable action at decision step {step}: {actions.tolist()}')
+        self.decision_actions[step] = actions
 
         if self._is_stage_time():
             for user_id in list(self.newest_arrive_user):
@@ -211,11 +229,13 @@ class Env(object):
                 self.schedule_user_stop_if_due(user)
                 self.queries_num += len(user.cur_query_list)
         if self.use_bs_agent:
-            bs_action = int(actions[self.bs_agent_id])
-            self.apply_bs_action(bs_action)
-            self.bs_action_history.append({
-                'step': step, 'timestamp': self.sys_time, 'action': bs_action,
-            })
+            for bs_idx, agent_id in enumerate(self.bs_agent_ids):
+                bs_action = int(actions[agent_id])
+                self.apply_bs_action(bs_action, bs_idx)
+                self.bs_action_history.append({
+                    'bs_idx': bs_idx, 'agent_id': agent_id,
+                    'step': step, 'timestamp': self.sys_time, 'action': bs_action,
+                })
 
     def check_finalized_rewards(self, decision_steps):
         for step in range(decision_steps):
@@ -299,6 +319,8 @@ class Env(object):
             query.user_id, query.User_QoS, query.id, query.geneTime,
             query.end_time, query.t_ep,
         ])
+        if query.end_flag and 0 <= query.user_id < len(self.Users):
+            self.Users[query.user_id].record_completed_query(query)
         if query.t_ep >= 0:
             self._resolved_queries_by_step[query.t_ep] += 1
             if self.use_bs_agent and self._current_reward_step >= 0 and query.User_QoS != 0:
@@ -314,11 +336,11 @@ class Env(object):
             gpu.update(self.sys_time)
         # RL 基站模式: 当前生效配置在 GPU 空闲时持续自动配置下一批,
         # 这样 1s 决策周期内可以连续处理多个 batch, 不会因等待下一次决策而空转
-        if self.bs_alg_name == 'rl' and self.bs_schedule_config is not None:
-            for gpu in self.BaseStation.gpu_cluster:
-                if gpu.busy_flag is False and gpu.batch_flag is False:
-                    self._schedule_bs_batch(gpu, size_log=self.bs_schedule_config[0],
-                                            model=self.bs_schedule_config[1])
+        if self.bs_alg_name == 'rl':
+            for bs_idx, gpu in enumerate(self.BaseStation.gpu_cluster):
+                cfg = self.bs_schedule_config[bs_idx]
+                if cfg is not None and gpu.busy_flag is False and gpu.batch_flag is False:
+                    self._schedule_bs_batch(gpu, size_log=cfg[0], model=cfg[1])
         # 如果有空闲的gpu，并且该gpu还未进行决策，则在系统进行一次step操作
         for gpu in self.BaseStation.gpu_cluster:
             if gpu.busy_flag is False and gpu.batch_flag is False:
@@ -361,6 +383,8 @@ class Env(object):
                         query.qos_compute()
                         query.user_qos_compute()
                         self._record_query_qos(query)
+                    # 满批启动后该 GPU 已进入忙状态, 本轮不再处理该 GPU 的剩余请求
+                    continue
 
                 elif 0 < self.BaseStation.Histogram.compute() < gpu.batch.real_size and self.stopflag is True:
                     gpu.busy_flag = True
@@ -395,17 +419,22 @@ class Env(object):
                         query.qos_compute()
                         query.user_qos_compute()
                         self._record_query_qos(query)
+                    # 最后一批由该 GPU 一次处理完, 清掉其他空闲 GPU 上已排队但无法启动的 batch
+                    for other in self.BaseStation.gpu_cluster:
+                        if other.id != gpu.id and other.busy_flag is False and other.batch_flag is True:
+                            other.batch_flag = False
+                            other.batch = None
         if step_flag >= 0:
             if self.bs_alg_name == 'new_heur_inter':
                 self.choose_action_NewHeuristic(step_flag, 0.4, 0.8)
         # RL 基站模式下 stopflag 后不再有决策步, 自动安排剩余请求的 drain batch
         if self.bs_alg_name == 'rl' and self.stopflag is True:
-            for gpu in self.BaseStation.gpu_cluster:
+            for bs_idx, gpu in enumerate(self.BaseStation.gpu_cluster):
                 if gpu.busy_flag is False and gpu.batch_flag is False:
                     remain = self.BaseStation.Histogram.compute()
                     if remain > 0:
                         self._schedule_bs_batch(gpu, size_log=self._drain_size_log(remain),
-                                                model=self._last_bs_model())
+                                                model=self._last_bs_model(bs_idx))
         self.realstopflag = self.is_drained()
 
     def _bs_action_to_config(self, action):
@@ -415,8 +444,8 @@ class Env(object):
         k = int(action) - 1
         return k // 2, k % 2  # size_log 0..6, model 0/1
 
-    def _last_bs_model(self):
-        cfg = self._bs_action_to_config(self.last_bs_action)
+    def _last_bs_model(self, bs_idx=0):
+        cfg = self._bs_action_to_config(self.last_bs_action[bs_idx])
         return cfg[1] if cfg is not None else 0
 
     @staticmethod
@@ -428,29 +457,33 @@ class Env(object):
         gpu.batch = Batch(size_log=size_log, model=model, gpu_type=1,
                           throughputlist=self.throughput, gpu_process_up=self.gpu_process_up)
 
-    def apply_bs_action(self, action):
-        """基站在决策时刻执行的动作 (由 runner 在 env.run() 前调用)
+    def apply_bs_action(self, action, bs_idx=0):
+        """指定基站在决策时刻执行的动作 (由 runner 在 env.run() 前调用)
 
-        动作 0 表示 noop, 关闭自动调度并取消尚未启动的待执行 batch;
-        动作 1..14 表示设置当前生效的 (size_log, model) 调度配置,
-        GPU 空闲时会按该配置自动连续启动新的 batch, 直到基站下次改变动作。
+        bs_idx 为基站智能体下标 (0..bs_num-1)。动作 0 表示 noop, 关闭该基站的自动调度
+        并取消尚未启动的待执行 batch; 动作 1..14 表示设置该基站当前生效的
+        (size_log, model) 调度配置, GPU 空闲时会按该配置自动连续启动新的 batch,
+        直到该基站下次改变动作。
         """
+        if not self.use_bs_agent:
+            return
+        if not 0 <= bs_idx < self.bs_num:
+            raise IndexError(f'bs_idx must be in [0, {self.bs_num}), got {bs_idx}')
         action = int(action)
-        self.last_bs_action = action if 0 <= action < BS_ACTION_COUNT else 0
+        self.last_bs_action[bs_idx] = action if 0 <= action < BS_ACTION_COUNT else 0
         if self.bs_alg_name != 'rl':
             return
         cfg = self._bs_action_to_config(action)
-        self.bs_schedule_config = cfg
+        self.bs_schedule_config[bs_idx] = cfg
+        gpu = self.BaseStation.gpu_cluster[bs_idx]
         if cfg is None:
-            # noop: 取消尚未启动的配置, 正在处理的 batch 不受影响
-            for gpu in self.BaseStation.gpu_cluster:
-                if gpu.busy_flag is False:
-                    gpu.batch_flag = False
-                    gpu.batch = None
-            return
-        for gpu in self.BaseStation.gpu_cluster:
+            # noop: 取消该基站尚未启动的配置, 正在处理的 batch 不受影响
             if gpu.busy_flag is False:
-                self._schedule_bs_batch(gpu, size_log=cfg[0], model=cfg[1])
+                gpu.batch_flag = False
+                gpu.batch = None
+            return
+        if gpu.busy_flag is False:
+            self._schedule_bs_batch(gpu, size_log=cfg[0], model=cfg[1])
 
     def choose_action_NewHeuristic(self, gpu_id, a=0.5, k=0.5):
         size_log, model = self.get_heuristic_bs_config(a, k)
@@ -547,11 +580,11 @@ class Env(object):
         state = th.from_numpy(state)
         return state
 
-    def get_bs_obs(self):
-        """基站智能体的 24 维观测 """
+    def get_bs_obs(self, bs_idx=0):
+        """指定基站智能体的 24 维观测 """
         obs = np.zeros(self.n_obs)
         # [0:16] 上一步基站动作 one-hot
-        last_action = int(np.clip(self.last_bs_action, 0, self.n_action - 1))
+        last_action = int(np.clip(self.last_bs_action[bs_idx], 0, self.n_action - 1))
         obs[last_action] = 1.0
 
         hist_count = self.BaseStation.Histogram.compute()
@@ -567,7 +600,7 @@ class Env(object):
                     min_slack = slack
         obs[18] = 1.0 if min_slack is None else np.clip(min_slack / 2000.0, 0.0, 1.0)
 
-        gpu = self.BaseStation.gpu_cluster[0]
+        gpu = self.BaseStation.gpu_cluster[bs_idx]
         if gpu.busy_flag:
             obs[19] = 1.0
             obs[20] = np.clip((gpu.now_endTime - self.sys_time) / 2000.0, 0.0, 1.0)
@@ -593,13 +626,8 @@ class Env(object):
         user_obs = np.zeros([self.n_agent, self.n_obs])
         for i in range(self.max_user_num):
             # 每个用户只调用一次 get_obs（原实现会重复调用 10 次以上，每次都重新遍历请求列表）
-            obs = self.Users[i].get_obs(self.sys_time, delta_t=1000)
-            user_obs[i][0] = obs[0] / 2000
-            user_obs[i][1] = (obs[1] - 2.4) / (240 - 2.4) if obs[1] != 0 else 0
-            user_obs[i][2] = obs[2] / 2000
-            user_obs[i][3] = (obs[3] - 2.4) / (240 - 2.4) if obs[3] != 0 else 0
-            user_obs[i][4] = obs[4] / 60
-            user_obs[i][5] = obs[5] / 60
+            obs = self.Users[i].get_obs(self.sys_time, delta_t=update_time)
+            user_obs[i, :6] = normalize_user_window(obs)
             action = th.from_numpy(np.array(obs[6]))
             action_one_hot = one_hot(self.n_action, action).numpy()
             user_obs[i][6: 6 + self.n_action] = action_one_hot
@@ -607,7 +635,8 @@ class Env(object):
             user_obs[i][6 + self.n_action + 1] = (obs[8] - self.min_band) / (self.max_band - self.min_band) if obs[8] != 0 else 0
 
         if self.use_bs_agent:
-            user_obs[self.bs_agent_id] = self.get_bs_obs()
+            for bs_idx, agent_id in enumerate(self.bs_agent_ids):
+                user_obs[agent_id] = self.get_bs_obs(bs_idx)
         return th.from_numpy(user_obs)
 
     def get_avail_actions(self):
@@ -621,7 +650,8 @@ class Env(object):
         if self.use_bs_agent:
             bs_avail = np.zeros(self.n_action)
             bs_avail[:BS_ACTION_COUNT] = 1.0
-            user_avail_actions[self.bs_agent_id] = bs_avail
+            for agent_id in self.bs_agent_ids:
+                user_avail_actions[agent_id] = bs_avail
         user_avail_actions = th.from_numpy(user_avail_actions)
         return user_avail_actions
 
@@ -719,7 +749,8 @@ class Env(object):
             if qos_info[5] == t_ep:  # 只取当前时间步的QoS记录
                 users_current_qos[qos_info[0]] += qos_info[1]
 
-        prefix = users_current_qos[:id + 1]
+        # 基站智能体没有独立 QoS, 统一使用全部客户端前缀
+        prefix = users_current_qos if id >= self.max_user_num else users_current_qos[:id + 1]
         std = np.std(prefix) if prefix.size > 1 else 0.0
         return float(prefix.mean() - self.penalty * std)
 

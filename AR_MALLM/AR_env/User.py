@@ -1,6 +1,9 @@
+from bisect import bisect_left, bisect_right
+from itertools import chain
+
 import numpy as np
 import torch as th
-from itertools import chain
+
 ObT = 1e-3  # 系统最小观测时间1ms
 update_time = int(1 / ObT)  # 用户更新参数时间为1s
 
@@ -53,6 +56,28 @@ class Query(object):
 
 
 
+def observation_window(queries, cur_time, delta_t):
+    """汇总已筛选的两个时间窗内的请求，边界上的请求计入最近一窗。"""
+    delays, uploads, qos = [], [], []
+    last_delays, last_uploads, last_qos = [], [], []
+    for query in queries:
+        if query.end_time >= cur_time - delta_t:
+            delays.append(query.end_time - query.geneTime)
+            uploads.append(query.arrivalTime - query.geneTime)
+            qos.append(query.User_QoS)
+        else:
+            last_delays.append(query.end_time - query.geneTime)
+            last_uploads.append(query.arrivalTime - query.geneTime)
+            last_qos.append(query.User_QoS)
+    return (
+        np.mean(delays) if delays else 0,
+        np.mean(uploads) if uploads else 0,
+        np.mean(last_delays) if last_delays else 0,
+        np.mean(last_uploads) if last_uploads else 0,
+        np.sum(qos), np.sum(last_qos),
+    )
+
+
 class User(object):
     def __init__(self, user_id, frame_rate=30, denseness_rate=1, band_trace=[]):
         self.id = user_id
@@ -92,6 +117,8 @@ class User(object):
         self.delta_t = 200  # 用户动态行为档位调整参数
         self.softddl = 1000
         self.hardddl = 2000
+        self.completed_end_times = []
+        self.completed_queries = []
 
     def activate(self, cur_time):
         # 激活时第一次生成请求列表
@@ -233,42 +260,24 @@ class User(object):
             estimate_band = 0
         return estimate_band
 
-#把用户过去两个 2 秒时间窗内的关键性能指标和环境状态打包成 9 维向量，作为强化学习策略网络的输入，用于学习如何动态调整帧率和压缩率。
+    def record_completed_query(self, query):
+        """多块 GPU 并行处理时，按实际完成时间登记请求。"""
+        index = bisect_right(self.completed_end_times, query.end_time)
+        self.completed_end_times.insert(index, query.end_time)
+        self.completed_queries.insert(index, query)
+
     def get_obs(self, cur_time, delta_t):
-        if self.active_flag is True and cur_time - self.gene_time >= 2000:
-            all_queries = list(chain(*self.effective_query_list))
-            query_complete_time = []
-            query_upload_time = []
-            last_query_complete_time = []
-            last_query_upload_time = []
-            qos = []
-            last_qos = []
-            for i in range(len(all_queries)):
-                if all_queries[-1-i].end_flag:
-                    if cur_time - delta_t <= all_queries[-1-i].end_time <= cur_time:
-                    
-                        query_complete_time.append(all_queries[-1-i].end_time - all_queries[-1-i].geneTime)
-                        query_upload_time.append(all_queries[-1-i].arrivalTime - all_queries[-1-i].geneTime)
-                        qos.append(all_queries[-1-i].User_QoS)
+        if not self.active_flag or cur_time - self.gene_time < 2000:
+            return (0,) * 9
 
-                    elif cur_time - 2 * delta_t <= all_queries[-1-i].end_time <= cur_time - delta_t:
-                        last_query_complete_time.append(all_queries[-1-i].end_time - all_queries[-1-i].geneTime)
-                        last_query_upload_time.append(all_queries[-1-i].arrivalTime - all_queries[-1-i].geneTime)
-                        last_qos.append(all_queries[-1-i].User_QoS)
-
-                    elif all_queries[-1-i].end_time < cur_time - 2 * delta_t:
-                        break
-            action = self.frame_rate_memory[self.update_times - 2][0] * 5 + self.dense_rate_memory[self.update_times - 2][0] + 1
-            band = self.upload_band_trace[self.update_times - 1]
-            last_band = self.upload_band_trace[self.update_times - 2]
-
-            if len(query_complete_time) > 0 and len(last_query_complete_time) > 0:
-                return np.mean(query_complete_time), np.mean(query_upload_time), np.mean(last_query_complete_time), np.mean(last_query_upload_time), np.sum(qos), np.sum(last_qos), action, band, last_band
-            elif len(query_complete_time) == 0 and len(last_query_complete_time) > 0:
-                return 0, 0, np.mean(last_query_complete_time), np.mean(last_query_upload_time), np.sum(qos), np.sum(last_qos), action, band, last_band
-            elif len(query_complete_time) > 0 and len(last_query_complete_time) == 0:
-                return np.mean(query_complete_time), np.mean(query_upload_time), 0, 0, np.sum(qos), np.sum(last_qos), action, band, last_band
-            else:
-                return 0, 0, 0, 0, np.sum(qos), np.sum(last_qos), action, band, last_band
-        else:
-            return 0, 0, 0, 0, 0, 0, 0, 0, 0
+        # 调度时已知预计完成时间。只统计已完成的请求，保留后续窗口需要的记录。
+        expired = bisect_left(self.completed_end_times, cur_time - 2 * delta_t)
+        if expired:
+            del self.completed_end_times[:expired]
+            del self.completed_queries[:expired]
+        upper = bisect_right(self.completed_end_times, cur_time)
+        window = observation_window(reversed(self.completed_queries[:upper]), cur_time, delta_t)
+        action = self.frame_rate_memory[self.update_times - 2][0] * 5 + self.dense_rate_memory[self.update_times - 2][0] + 1
+        band = self.upload_band_trace[self.update_times - 1]
+        last_band = self.upload_band_trace[self.update_times - 2]
+        return (*window, action, band, last_band)

@@ -2,7 +2,9 @@ import numpy as np
 from torch.utils.data import Dataset
 
 from AR_env.BaseStation import BS_ACTION_COUNT
-from plm_special.data.exp_pool import validate_base_station_records
+from plm_special.data.exp_pool import (
+    normalize_bs_agent_ids, pool_bs_agent_ids, validate_base_station_records,
+)
 
 
 def discount_returns(rewards, gamma, scale):
@@ -28,7 +30,7 @@ class ExperienceDataset(Dataset):
     """
 
     def __init__(self, exp_pool, gamma=1.0, scale=10, max_length=30, sample_step=None, *,
-                 bs_agent_id=None):
+                 bs_agent_id=None, bs_agent_ids=None):
         if len(exp_pool) == 0:
             raise ValueError('experience pool is empty')
         if not 0 <= gamma <= 1:
@@ -42,13 +44,17 @@ class ExperienceDataset(Dataset):
         if sample_step <= 0:
             raise ValueError('sample_step must be positive')
 
-        pool_bs_agent_id = getattr(exp_pool, 'bs_agent_id', None)
-        if bs_agent_id is None:
-            bs_agent_id = pool_bs_agent_id
-        if pool_bs_agent_id is not None and pool_bs_agent_id != bs_agent_id:
+        pool_bs_ids = pool_bs_agent_ids(exp_pool)
+        if bs_agent_id is None and bs_agent_ids is None:
+            requested_bs_ids = pool_bs_ids
+        else:
+            requested_bs_ids = normalize_bs_agent_ids(bs_agent_id, bs_agent_ids)
+        if pool_bs_ids and pool_bs_ids != requested_bs_ids:
             raise ValueError('experience pool base station id does not match the environment')
-        if bs_agent_id is not None:
-            validate_base_station_records(exp_pool, bs_agent_id)
+        self.bs_agent_ids = requested_bs_ids
+        self.bs_agent_id = requested_bs_ids[0] if requested_bs_ids else None
+        if requested_bs_ids:
+            validate_base_station_records(exp_pool, bs_agent_ids=requested_bs_ids)
 
         self.exp_pool = exp_pool
         self.exp_pool_size = len(exp_pool)
@@ -316,11 +322,22 @@ class JointExperienceDataset(Dataset):
         self.num_agents = int(self.metadata['num_agents'])
         self.num_actions = int(self.metadata['num_actions'])
         self.state_dim = int(self.metadata['state_dim'])
-        self.bs_agent_id = self.metadata.get('bs_agent_id')
-        if self.bs_agent_id is not None and (
-            self.bs_agent_id != self.num_agents - 1 or self.num_actions != BS_ACTION_COUNT + 1
+        declared_bs_ids = self.metadata.get('bs_agent_ids')
+        if declared_bs_ids is None:
+            legacy_bs_id = self.metadata.get('bs_agent_id')
+            declared_bs_ids = [] if legacy_bs_id is None else [legacy_bs_id]
+        self.bs_agent_ids = normalize_bs_agent_ids(bs_agent_ids=declared_bs_ids)
+        self.bs_agent_id = self.bs_agent_ids[0] if self.bs_agent_ids else None
+        expected_bs_ids = list(range(
+            self.num_agents - len(self.bs_agent_ids), self.num_agents
+        )) if self.bs_agent_ids else []
+        if self.bs_agent_ids and (
+            self.bs_agent_ids != expected_bs_ids
+            or self.num_actions != BS_ACTION_COUNT + 1
         ):
-            raise ValueError('joint data must place the base station last with a 16-class action space')
+            raise ValueError(
+                'joint data must place base station agents last with a 16-class action space'
+            )
         if self.metadata.get('pre_r_included') is not False:
             raise ValueError('joint experience data must not include pre_r')
         if len(self.episodes) != self.metadata['num_episodes']:
@@ -385,11 +402,15 @@ class JointExperienceDataset(Dataset):
             if not np.all(actions[~active_mask] == 0):
                 raise ValueError(f'episode {episode_id} inactive actions must use class 0')
             legal_actions = (actions >= 1) & (actions < self.num_actions)
-            if self.bs_agent_id is not None:
-                bs_actions = actions[:, self.bs_agent_id]
-                if not active_mask[:, self.bs_agent_id].all() or forced_mask[:, self.bs_agent_id].any():
-                    raise ValueError(f'episode {episode_id} must include a base station decision at every step')
-                legal_actions[:, self.bs_agent_id] = (bs_actions >= 0) & (bs_actions < BS_ACTION_COUNT)
+            for bs_agent_id in self.bs_agent_ids:
+                bs_actions = actions[:, bs_agent_id]
+                if not active_mask[:, bs_agent_id].all() or forced_mask[:, bs_agent_id].any():
+                    raise ValueError(
+                        f'episode {episode_id} must include a base station decision at every step'
+                    )
+                legal_actions[:, bs_agent_id] = (
+                    (bs_actions >= 0) & (bs_actions < BS_ACTION_COUNT)
+                )
             if not legal_actions[active_mask].all():
                 raise ValueError(f'episode {episode_id} active action is outside the valid range')
             if policy_mask.any():

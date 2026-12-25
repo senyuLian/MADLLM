@@ -31,7 +31,10 @@ from torch.optim.lr_scheduler import LambdaLR
 
 from config import cfg, profile_arguments
 from make_exp_pool import default_experience_pool_path
-from rw_config import get_bs_agent_id, get_config, resolve_config_path
+from rw_config import (
+    apply_agent_layout, get_bs_agent_id, get_bs_agent_ids, get_bs_num, get_config,
+    resolve_config_path,
+)
 from baseline_special.utils.constants import BITRATE_LEVELS
 from plm_special.trainer import Trainer
 from plm_special.evaluate import Runner
@@ -46,7 +49,8 @@ from plm_special.utils.utils import set_random_seed
 from plm_special.utils.plm_utils import load_plm
 from plm_special.utils.console_logger import ConsoleLogger
 
-_EVAL_OPTIONS = {'train_snapshot', 'eval_clients', 'eval_horizon', 'eval_seeds'}
+_EVAL_OPTIONS = {'train_snapshot', 'eval_clients', 'eval_horizon', 'eval_bs', 'eval_seeds'}
+_GENERALIZATION_PRESET = cfg._module_dir / 'experiments' / 'generalization.json'
 
 
 def _generalization_requested(args):
@@ -177,7 +181,9 @@ def _resolve_experiment(args):
     bs_agent_id = get_bs_agent_id(environment)
     if source is None:
         if args.exp_pool_path is None:
-            args.exp_pool_path = str(default_experience_pool_path(args.joint, bs_agent_id))
+            args.exp_pool_path = str(default_experience_pool_path(
+                args.joint, bs_agent_id, get_bs_num(environment),
+            ))
         args.exp_pool_path = str(Path(args.exp_pool_path).expanduser().resolve())
 
     if args.penalty is None:
@@ -196,10 +202,7 @@ def _resolve_experiment(args):
             f'the AR policy requires {BITRATE_LEVELS} actions and {BITRATE_LEVELS + 8} observation features'
         )
     if bs_agent_id is not None or args.bs_agent is False:
-        num_agents = scene['max_user_num'] + int(bs_agent_id is not None)
-        environment['env_config'].update(
-            n_agent=num_agents, n_state=num_agents * agent['n_obs'] + 2 * scene['max_user_num'],
-        )
+        apply_agent_layout(environment)
     elif environment['env_config']['n_agent'] < scene['max_user_num']:
         raise ValueError('env_config.n_agent must cover AR_env_config.max_user_num')
     elif args.joint and environment['env_config']['n_agent'] != scene['max_user_num']:
@@ -465,8 +468,11 @@ def _evaluate(args, model, exp_dataset_info, eval_process_reward_fn):
 
     save_variable(ct_lst, result_dir / 'ct_lst_test')
     if runner.env.use_bs_agent:
-        _write_snapshot(result_dir / 'base_station_actions.json', runner.env.bs_action_history)
+        # HCOMA writes the full sequence for each station before the next station.
+        history = sorted(runner.env.bs_action_history, key=lambda item: item['bs_idx'])
+        _write_snapshot(result_dir / 'base_station_actions.json', history)
     if generalization:
+        np.savetxt(result_dir / 'actions', runner.env.decision_actions[:runner.t_ep], fmt='%d')
         save_variable(runner.env.get_all_reward(), result_dir / 'team_rewards')
         print('QoS per active client second =', metrics['qos_per_active_client_second'])
     _write_snapshot(result_dir / 'evaluation_metrics.json', metrics)
@@ -484,7 +490,7 @@ def _load_dataset(args, snapshot):
             'or pass --exp-pool-path.'
         )
     config = args.runtime_config
-    bs_agent_id = get_bs_agent_id(config)
+    bs_agent_ids = get_bs_agent_ids(config)
     num_agents = config['env_config']['n_agent']
     with exp_pool_path.open('rb') as file:
         pool_stat = os.fstat(file.fileno())
@@ -504,7 +510,7 @@ def _load_dataset(args, snapshot):
             sample_step=args.sample_step,
         )
         metadata = exp_dataset.metadata
-        if exp_dataset.bs_agent_id != bs_agent_id:
+        if exp_dataset.bs_agent_ids != bs_agent_ids:
             raise ValueError('joint dataset base station id does not match the environment')
         expected_joint_shape = (
             config['RL_config']['max_seq_length'],
@@ -532,7 +538,7 @@ def _load_dataset(args, snapshot):
                 f'{exp_pool_path} contains joint data; run with --joint to use it'
             )
         pool_bs_agent_id = getattr(exp_pool, 'bs_agent_id', None)
-        if pool_bs_agent_id is not None and pool_bs_agent_id != bs_agent_id:
+        if pool_bs_agent_id is not None and pool_bs_agent_id not in bs_agent_ids:
             raise ValueError('experience pool base station id does not match the environment')
         exp_dataset = ExperienceDataset(
             exp_pool,
@@ -540,7 +546,7 @@ def _load_dataset(args, snapshot):
             scale=args.scale,
             max_length=args.w,
             sample_step=args.sample_step,
-            bs_agent_id=bs_agent_id,
+            bs_agent_ids=bs_agent_ids or None,
         )
     batches_per_epoch = math.ceil(len(exp_dataset) / args.batch_size)
     optimizer_steps = args.num_epochs * math.ceil(batches_per_epoch / args.grad_accum_steps)
@@ -584,7 +590,8 @@ def _validate_dataset_info(args, info):
 
 def _build_policy(args, paths, max_ep_len):
     config = args.runtime_config
-    bs_agent_id = get_bs_agent_id(config)
+    bs_agent_ids = get_bs_agent_ids(config)
+    bs_agent_id = bs_agent_ids[0] if bs_agent_ids else None
     num_agents = config['env_config']['n_agent']
     # args.device_out and args.device_mid are used for model parallelism (currently only support llama) 
     # For data/modules near the input side, we use args.device.
@@ -649,13 +656,15 @@ def _build_policy(args, paths, max_ep_len):
         which_layer=args.which_layer,
         use_pre_r=bool(args.use_pre_r),
         num_agents=num_agents,
-        bs_agent_id=bs_agent_id,
+        bs_agent_ids=bs_agent_ids,
     )
 
     model_info = {
         'policy_mode': 'joint' if args.joint else 'serial',
         'num_agents': num_agents,
         'bs_agent_id': bs_agent_id,
+        'bs_agent_ids': bs_agent_ids,
+        'bs_num': len(bs_agent_ids),
         'backbone_dtype': backbone_dtype,
         'hidden_size': plm_embed_size,
         'timestep_embeddings': rl_policy.embed_timestep.num_embeddings,
@@ -665,17 +674,42 @@ def _build_policy(args, paths, max_ep_len):
 
 def _evaluation_plan(args, paths, dataset):
     training = args.runtime_config
-    clients = args.eval_clients or [training['AR_env_config']['max_user_num']]
-    horizons = args.eval_horizon or [training['RL_config']['max_seq_length']]
-    seeds = args.eval_seeds or [args.seed]
-    single_output = args.result_dir is not None and len(clients) * len(horizons) * len(seeds) == 1
+    train_clients = training['AR_env_config']['max_user_num']
+    train_horizon = training['RL_config']['max_seq_length']
+    baseline_bs = max(1, get_bs_num(training))
+    axes_only = not (args.config or args.eval_clients or args.eval_horizon or args.eval_bs)
+    preset = {}
+    if axes_only or args.eval_seeds is None:
+        preset = json.loads(_GENERALIZATION_PRESET.read_text(encoding='utf-8'))
+    seeds = args.eval_seeds or preset['eval_seeds']
+    if axes_only:
+        # Match the baseline's single-factor sweeps, counting the training scene once.
+        scenarios = [(n, train_horizon, baseline_bs) for n in preset['eval_clients']]
+        scenarios += [(train_clients, t, baseline_bs) for t in preset['eval_horizon'] if t != train_horizon]
+        scenarios += [
+            (train_clients, train_horizon, b)
+            for b in preset.get('eval_bs', []) if b != baseline_bs
+        ]
+    else:
+        scenarios = list(product(
+            args.eval_clients or [train_clients],
+            args.eval_horizon or [train_horizon],
+            args.eval_bs or [baseline_bs],
+        ))
+    single_output = args.result_dir is not None and len(scenarios) * len(seeds) == 1
     plan = []
-    for n, horizon in product(clients, horizons):
-        config, mapping = make_scenario(training, n, horizon, args.gamma, dataset.get('max_timestep'))
+    for n, horizon, bs_num in scenarios:
+        config, mapping = make_scenario(
+            training, n, horizon, args.gamma, dataset.get('max_timestep'), bs_num=bs_num,
+        )
+        scenario_name = f'clients_{n}'
+        if bs_num != baseline_bs:
+            scenario_name += f'_bs_{bs_num}'
+        scenario_name += f'_horizon_{horizon}'
         for seed in seeds:
             directory = paths.results_dir
             if not single_output:
-                directory = directory / f'clients_{n}_horizon_{horizon}' / f'seed_{seed}'
+                directory = directory / scenario_name / f'seed_{seed}'
             plan.append((config, mapping, seed, directory))
     return plan
 
@@ -683,18 +717,25 @@ def _evaluation_plan(args, paths, dataset):
 def _evaluation_snapshot(snapshot, config, mapping, seed, directory):
     environment = _environment_settings(config)
     environment['env_config'] = config['env_config']
+    num_agents = config['env_config']['n_agent']
     result = {
         **snapshot,
         'parameters': {**snapshot['parameters'], 'seed': seed, 'result_dir': str(directory)},
         'paths': {**snapshot['paths'], 'result_dir': str(directory)},
         'environment': environment,
-        'generalization': asdict(mapping),
+        'generalization': {
+            **asdict(mapping),
+            'agent_id_features': [mapping.agent_feature(i) for i in range(num_agents)],
+        },
     }
     if 'model' in snapshot:
+        bs_agent_ids = get_bs_agent_ids(config)
         result['model'] = {
             **snapshot['model'],
-            'num_agents': config['env_config']['n_agent'],
-            'bs_agent_id': get_bs_agent_id(config),
+            'num_agents': num_agents,
+            'bs_agent_id': bs_agent_ids[0] if bs_agent_ids else None,
+            'bs_agent_ids': bs_agent_ids,
+            'bs_num': len(bs_agent_ids),
         }
     return result
 
@@ -715,18 +756,25 @@ def _evaluate_scenarios(args, paths, snapshot, plan, model, info, process_reward
         case_args.seed = seed
         # The action heads are shared. Only the runtime layout changes between episodes.
         model.num_agents = config['env_config']['n_agent']
-        model.bs_agent_id = get_bs_agent_id(config)
-        print(f'Evaluating {mapping.clients} clients, {mapping.horizon} steps, seed {seed}')
+        bs_agent_ids = get_bs_agent_ids(config)
+        model.bs_agent_ids = tuple(bs_agent_ids)
+        model.bs_agent_id = bs_agent_ids[0] if bs_agent_ids else None
+        print(
+            f'Evaluating {mapping.clients} clients, {mapping.bs_num} base stations, '
+            f'{mapping.horizon} steps, seed {seed}'
+        )
         metrics = _evaluate(case_args, model, info, process_reward)
-        results.setdefault((mapping.clients, mapping.horizon), []).append(metrics)
+        results.setdefault((mapping.clients, mapping.horizon, mapping.bs_num), []).append(metrics)
         case_snapshot = _evaluation_snapshot(snapshot, config, mapping, seed, directory)
         _write_snapshot(directory / 'resolved_eval_config.json', {
             **case_snapshot, 'phase': 'test', 'evaluated_checkpoint': str(checkpoint),
         })
 
+    train_bs = get_bs_num(args.runtime_config)
     baseline = (
         args.runtime_config['AR_env_config']['max_user_num'],
         args.runtime_config['RL_config']['max_seq_length'],
+        max(1, train_bs),
     )
     rows = summarize(results, baseline)
     table = io.StringIO()
@@ -753,6 +801,7 @@ def run(args):
         elif plan:
             snapshot['evaluations'] = [
                 {**asdict(mapping), 'seed': seed, 'result_dir': str(directory),
+                 **config['env_config'], 'gpu_num': config['AR_env_config']['gpu_num'],
                  'user_arrive_time': config['AR_env_config']['user_arrive_time'],
                  'user_active_time': config['AR_env_config']['user_active_time']}
                 for config, mapping, seed, directory in plan
@@ -919,7 +968,10 @@ def parse_args(argv=None):
     )
     parser.add_argument('--grad-accum-steps', type=int, default=cfg.grad_accum_steps)
     parser.add_argument('--grad-norm-clip', type=float, default=cfg.grad_norm_clip)
-    parser.add_argument('--seed', type=int, default=cfg.seed)
+    parser.add_argument(
+        '--seed', type=int, default=cfg.seed,
+        help='training seed or an explicit single seed for evaluation',
+    )
     parser.add_argument('--scale', type=float, default=cfg.scale)
     parser.add_argument('--use-pre-r', type=int, default=cfg.use_pre_r, choices=[0, 1], help='是否在训练中引入 pre_rs 输入（1=使用，0=关闭）')
 
@@ -935,15 +987,19 @@ def parse_args(argv=None):
     )
     parser.add_argument(
         '--eval-clients', nargs='+', type=int, metavar='N',
-        help='client counts for frozen evaluation (default: training count)',
+        help='client counts for frozen evaluation',
     )
     parser.add_argument(
         '--eval-horizon', nargs='+', type=int, metavar='T',
-        help='task lengths in seconds for frozen evaluation (default: training length)',
+        help='task lengths in seconds for frozen evaluation',
+    )
+    parser.add_argument(
+        '--eval-bs', nargs='+', type=int, metavar='B',
+        help='base station counts for frozen evaluation',
     )
     parser.add_argument(
         '--eval-seeds', nargs='+', type=int, metavar='SEED',
-        help='seeds for every evaluation scenario (default: --seed)',
+        help='seeds for every evaluation scenario, falling back to explicit --seed or generalization.json',
     )
     parser.add_argument(
         '--ablate-pre-r', dest='ablate_pre_r', action='store_true',
@@ -983,18 +1039,24 @@ def parse_args(argv=None):
     if _generalization_requested(args):
         if args.adapt:
             parser.error('generalization options are for --test and --print-config only')
-        for name in ('eval_clients', 'eval_horizon', 'eval_seeds'):
+        for name in ('eval_clients', 'eval_horizon', 'eval_bs', 'eval_seeds'):
             values = getattr(args, name)
             if values and len(set(values)) != len(values):
                 parser.error(f'--{name.replace("_", "-")} contains duplicate values')
-        if any(value <= 0 for value in (args.eval_clients or []) + (args.eval_horizon or [])):
-            parser.error('--eval-clients and --eval-horizon must be positive')
+        if any(
+            value <= 0
+            for value in (args.eval_clients or []) + (args.eval_horizon or []) + (args.eval_bs or [])
+        ):
+            parser.error('--eval-clients, --eval-horizon and --eval-bs must be positive')
         path = _snapshot_path(args)
         if path is not None:
             try:
                 args = _snapshot_arguments(parser, arguments, path)
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 parser.error(f'{path}: invalid training snapshot: {exc}')
+        # A seed restored from training is not an explicit evaluation override.
+        if args.eval_seeds is None and any(arg.partition('=')[0] == '--seed' for arg in arguments):
+            args.eval_seeds = [args.seed]
         if any(not 0 <= seed < 2**32 for seed in [args.seed, *(args.eval_seeds or [])]):
             parser.error('evaluation seeds must be in [0, 2**32)')
     if profile_path is not None:
