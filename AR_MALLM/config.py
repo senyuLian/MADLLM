@@ -158,7 +158,7 @@ def profile_arguments(path, defaults):
                 raise ValueError(f'{name} must be an integer or a nonempty list of integers')
             arguments.extend([option, *(str(item) for item in values)])
             continue
-        if name in {'ablate_pre_r', 'bs_agent', 'joint'}:
+        if name in {'ablate_pre_r', 'bs_agent', 'joint', 'eval_greedy'}:
             if not isinstance(value, bool):
                 raise ValueError(f'{name} must be a JSON boolean')
             arguments.append(option if value else '--no-' + option[2:])

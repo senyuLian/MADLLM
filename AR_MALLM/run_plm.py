@@ -141,7 +141,7 @@ def _profile_run_id(args, environment):
     # evaluating a saved run. They should not change its checkpoint lookup.
     excluded = {
         'config', 'env_config', 'print_config', 'adapt', 'test', 'run_id',
-        'model_dir', 'result_dir', 'device', 'device_out', 'device_mid', 'bs_agent',
+        'model_dir', 'result_dir', 'device', 'device_out', 'device_mid', 'bs_agent', 'eval_greedy',
     }
     settings = {key: value for key, value in vars(args).items() if key not in excluded | _EVAL_OPTIONS}
     identity = json.dumps([settings, _environment_settings(environment)], sort_keys=True, allow_nan=False)
@@ -228,6 +228,8 @@ def _resolve_experiment(args):
     if args.result_dir is not None:
         results_dir = Path(args.result_dir).expanduser().resolve()
         args.result_dir = str(results_dir)
+    elif args.eval_greedy:
+        results_dir = results_dir / 'greedy'
     if args.model_dir is not None:
         args.model_dir = str(Path(args.model_dir).expanduser().resolve())
 
@@ -657,6 +659,7 @@ def _build_policy(args, paths, max_ep_len):
         use_pre_r=bool(args.use_pre_r),
         num_agents=num_agents,
         bs_agent_ids=bs_agent_ids,
+        eval_greedy=args.eval_greedy,
     )
 
     model_info = {
@@ -904,7 +907,9 @@ def _snapshot_arguments(parser, arguments, path):
     if type(rows) is not int or rows <= last_step:
         raise ValueError('model.timestep_embeddings does not cover the training timesteps')
 
-    parser.set_defaults(**settings, seed=params.get('seed', cfg.seed))
+    parser.set_defaults(
+        **settings, seed=params.get('seed', cfg.seed), eval_greedy=params.get('eval_greedy', False)
+    )
     args = parser.parse_args(arguments)
     for key, value in settings.items():
         if getattr(args, key) != value:
@@ -980,6 +985,10 @@ def parse_args(argv=None):
     # other settings
     parser.add_argument('--adapt', action="store_true", help='adapt model')
     parser.add_argument('--test', action="store_true", help='test model')
+    parser.add_argument(
+        '--eval-greedy', action=BooleanOptionalAction, default=False,
+        help='choose the highest-scoring valid action during evaluation instead of sampling',
+    )
     parser.add_argument('--model-dir', help='model weight dir for testing')
     parser.add_argument('--result-dir', help='directory for evaluation outputs')
     parser.add_argument(

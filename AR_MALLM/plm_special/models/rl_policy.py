@@ -61,6 +61,7 @@ class OfflineRLPolicy(nn.Module):
             num_agents=5,
             bs_agent_id=None,
             bs_agent_ids=None,
+            eval_greedy=False,
             **kwargs
     ):
         super().__init__()
@@ -97,6 +98,7 @@ class OfflineRLPolicy(nn.Module):
         # 兼容单基站属性/调用方
         self.bs_agent_id = bs_ids[0] if bs_ids else None
         self._eval_generators = None
+        self.eval_greedy = eval_greedy
         self.max_ep_len = max_ep_len
         self.bitrate_levels = bitrate_levels
         self.max_length = max_length
@@ -476,6 +478,10 @@ class OfflineRLPolicy(nn.Module):
         valid_actions = mask.nonzero(as_tuple=True)[0]
         if valid_actions.numel() == 0:
             raise ValueError(f'no action is available for active agent {agent_id}')
+        if self.eval_greedy and not self.training:
+            best = flat_logits[valid_actions].argmax()
+            return int(valid_actions[best]), 0.0
+
         if self._eval_generators is not None:
             client_generator, bs_generator = self._eval_generators
             generator = bs_generator if agent_id in self.bs_agent_ids else client_generator
