@@ -61,7 +61,7 @@ class OfflineRLPolicy(nn.Module):
             num_agents=5,
             bs_agent_id=None,
             bs_agent_ids=None,
-            eval_greedy=False,
+            eval_greedy=True,
             **kwargs
     ):
         super().__init__()

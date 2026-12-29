@@ -95,6 +95,7 @@ def test_joint_sampling_returns_all_active_actions_and_one_history_step():
 @pytest.mark.parametrize('policy_type', [OfflineRLPolicy, JointOfflineRLPolicy])
 def test_policy_respects_base_station_and_client_action_masks(policy_type):
     model = _policy(policy_type, num_agents=2, bs_agent_id=1).eval()
+    assert model.eval_greedy is True
     states = torch.zeros(2, 24)
     available = np.ones((2, 16), dtype=bool)
 

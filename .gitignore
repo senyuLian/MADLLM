@@ -41,4 +41,5 @@ downloaded_plms/
 *.ckpt
 *.safetensors
 *.log
+/server_result/
 /server_results/

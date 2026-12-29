@@ -48,6 +48,7 @@ def test_print_config_reports_final_settings_without_loading_assets(tmp_path, ou
     profile = write_json(tmp_path / 'run.json', {
         'env_config': 'scene.json', 'exp_pool_path': 'exp/pool.pkl', 'w': 6,
         'batch_size': 1, 'grad_accum_steps': 2, 'ablate_pre_r': True, 'use_pre_r': False,
+        'eval_greedy': False,
     })
 
     command = ['--config', str(profile), '--print-config', '--grad-accum-steps', '3', '--no-ablate-pre-r']
@@ -56,6 +57,7 @@ def test_print_config_reports_final_settings_without_loading_assets(tmp_path, ou
     params = snapshot['parameters']
     assert params['grad_accum_steps'] == 3
     assert not params['ablate_pre_r']
+    assert params['eval_greedy'] is False
     assert params['use_pre_r'] == 0
     assert params['exp_pool_path'] == str(tmp_path / 'exp' / 'pool.pkl')
     assert params['penalty'] == scene['AR_env_config']['penalty']
@@ -87,6 +89,8 @@ def test_cli_only_still_finds_legacy_checkpoints(output_dirs):
     args = parse_args(['--test'])
     paths = _resolve_experiment(args)
     assert args.run_id is None
+    assert args.eval_greedy is True
+    assert paths.results_dir.name == 'greedy'
     assert paths.models_dir.parent.name.endswith('_ss-all')
     legacy = paths.checkpoints[1]
     for name in ('9', '10', 'notes'):
@@ -279,6 +283,8 @@ def test_frozen_grid_keeps_baseline_and_reuses_one_checkpoint(tmp_path, monkeypa
     run_plm.save_model(args, policy, checkpoint)
     run(args)
     source = json.loads((reference / 'resolved_eval_config.json').read_text(encoding='utf-8'))
+    assert source['parameters']['eval_greedy'] is True
+    source['parameters']['eval_greedy'] = False
     write_json(checkpoint.parent / 'resolved_config.json', {**source, 'phase': 'train'})
 
     profile = write_json(tmp_path / 'grid.json', {
@@ -294,7 +300,9 @@ def test_frozen_grid_keeps_baseline_and_reuses_one_checkpoint(tmp_path, monkeypa
 
     monkeypatch.setattr(run_plm, 'load_model', record_load)
     monkeypatch.setattr(run_plm, '_load_dataset', lambda *_: pytest.fail('snapshot should supply the statistics'))
-    run(parse_args(['--test', '--config', str(profile)]))
+    command = ['--test', '--config', str(profile)]
+    assert parse_args([*command, '--no-eval-greedy']).eval_greedy is False
+    run(parse_args(command))
     assert loads == [checkpoint]
     grid = tmp_path / 'grid'
     baseline = grid / 'clients_5_horizon_9' / 'seed_7'
@@ -302,6 +310,7 @@ def test_frozen_grid_keeps_baseline_and_reuses_one_checkpoint(tmp_path, monkeypa
         assert (baseline / file).read_bytes() == (reference / file).read_bytes()
     long_run = grid / 'clients_7_horizon_18' / 'seed_8'
     snapshot = json.loads((long_run / 'resolved_eval_config.json').read_text(encoding='utf-8'))
+    assert snapshot['parameters']['eval_greedy'] is True
     assert snapshot['model']['timestep_embeddings'] == 9
     assert snapshot['environment']['env_config'] == {'n_agent': 7, 'n_state': 182}
     assert snapshot['generalization']['reward_multiplier'] == 0.5
@@ -430,15 +439,22 @@ def test_base_station_trains_and_evaluates(tmp_path, output_dirs, monkeypatch, j
         'grad_accum_steps': 32, 'device': 'cpu',
     })
     command = ['--config', str(profile)]
+
+    def fail_on_sample(*_args, **_kwargs):
+        pytest.fail('default evaluation must choose greedy actions')
+
+    monkeypatch.setattr(torch, 'multinomial', fail_on_sample)
     run(parse_args([*command, '--adapt']))
     train_file, = output_dirs[0].rglob('resolved_config.json')
     train = json.loads(train_file.read_text(encoding='utf-8'))
+    assert train['parameters']['eval_greedy'] is True
     assert train['environment']['env_config']['n_agent'] == 6
     assert train['model']['bs_agent_id'] == 5
 
     result = tmp_path / 'eval'
     run(parse_args([*command, '--test', '--result-dir', str(result)]))
     evaluation = json.loads((result / 'resolved_eval_config.json').read_text(encoding='utf-8'))
+    assert evaluation['parameters']['eval_greedy'] is True
     assert evaluation['evaluated_checkpoint'] == train['paths']['best_model_dir']
     metrics = json.loads((result / 'evaluation_metrics.json').read_text(encoding='utf-8'))
     assert np.isfinite(metrics['total_team_reward'])

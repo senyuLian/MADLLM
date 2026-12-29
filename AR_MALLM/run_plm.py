@@ -877,7 +877,7 @@ def _snapshot_path(args):
 
 
 def _snapshot_arguments(parser, arguments, path):
-    """Restore the policy and reward settings, keeping evaluation devices and seeds local."""
+    """Restore the policy and reward settings for the current evaluation."""
     with path.open(encoding='utf-8') as file:
         source = json.load(file)
     if not isinstance(source, dict) or 'generalization' in source:
@@ -907,9 +907,8 @@ def _snapshot_arguments(parser, arguments, path):
     if type(rows) is not int or rows <= last_step:
         raise ValueError('model.timestep_embeddings does not cover the training timesteps')
 
-    parser.set_defaults(
-        **settings, seed=params.get('seed', cfg.seed), eval_greedy=params.get('eval_greedy', False)
-    )
+    # Action selection follows the current evaluation command and its profile.
+    parser.set_defaults(**settings, seed=params.get('seed', cfg.seed))
     args = parser.parse_args(arguments)
     for key, value in settings.items():
         if getattr(args, key) != value:
@@ -986,8 +985,8 @@ def parse_args(argv=None):
     parser.add_argument('--adapt', action="store_true", help='adapt model')
     parser.add_argument('--test', action="store_true", help='test model')
     parser.add_argument(
-        '--eval-greedy', action=BooleanOptionalAction, default=False,
-        help='choose the highest-scoring valid action during evaluation instead of sampling',
+        '--eval-greedy', action=BooleanOptionalAction, default=True,
+        help='choose the highest-scoring valid action during evaluation. Use --no-eval-greedy to sample',
     )
     parser.add_argument('--model-dir', help='model weight dir for testing')
     parser.add_argument('--result-dir', help='directory for evaluation outputs')

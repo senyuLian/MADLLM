@@ -64,7 +64,7 @@ flowchart LR
 python AR_MALLM/smoke_demo.py
 ```
 
-该命令会用固定种子生成两段合成多智能体轨迹，依次执行经验池构建、episode-aware Reward-to-Go、微型 GPT-2 + LoRA 一轮训练和全局历史在线采样。成功时输出 `MADLLM smoke demo passed` 及本次运行摘要。它用于验证系统集成，不代表正式模型效果。
+该命令会用固定种子生成两段合成多智能体轨迹，依次执行经验池构建、episode-aware Reward-to-Go、微型 GPT-2 + LoRA 一轮训练和基于全局历史的在线贪心推理。成功时输出 `MADLLM smoke demo passed` 及本次运行摘要。它用于验证系统集成，不代表正式模型效果。
 
 ## 工作流程
 
@@ -254,6 +254,8 @@ AR_MALLM/artifacts/exp_pools/AR_exp_pool_coma_90_0std_dta_2000.pkl
 
 ## 训练与测试
 
+串行和联合模型的训练期评估、独立测试与泛化评估默认采用贪心动作，即在可用动作中选择得分最高的一项。训练时按贪心评估的综合分（总 QoS − `penalty` × 客户端累计 QoS 标准差）保存最佳检查点。复现采样评估时可传入 `--no-eval-greedy`，或在本次运行的实验 JSON 中设置 `"eval_greedy": false`。加载训练快照后的动作选择方式由本次评估的配置决定。
+
 ### 训练
 
 下面的示例使用 GPT-2 Small 和 LoRA，适合先验证完整流程：
@@ -291,8 +293,7 @@ python run_plm.py --adapt --exp-pool-path artifacts/exp_pools/training_data_2000
 
 训练日志和检查点会写入 `AR_MALLM/data/ft_plms/<模型>/<数据集>_ss-<采样步长>/<实验参数>/`；
 未指定采样步长时目录名使用 `ss-all`，实际采样步长等于上下文窗口 `w`。实验目录名包含 LoRA/full、窗口、gamma、状态维度、学习率、warmup、轮数、seed、return scale、penalty 和 `pre_r` 设置。
-独立测试结果默认保存到 `AR_MALLM/artifacts/results/<数据集>_ss-<采样步长>/<实验参数>/`；
-可用 `--result-dir` 指定其他目录。设置 `--rank -1` 使用全参数微调；正整数启用对应秩的 LoRA。
+独立测试结果写入 `AR_MALLM/artifacts/results/<数据集>_ss-<采样步长>/<实验参数>/` 下。贪心评估默认使用该运行目录下的 `greedy/`，也可用 `--result-dir` 指定输出目录。设置 `--rank -1` 使用全参数微调。正整数启用对应秩的 LoRA。
 
 ### 实验配置文件
 
@@ -361,7 +362,7 @@ python AR_MALLM/run_plm.py --test --config AR_MALLM/experiments/generalization.j
 - 对于任务长度 `T`，最后一个客户端的到达时间为 `A = round(40 × T / 90)` 秒。各客户端均匀分布在 `0–A` 秒，按秒取整，每人活跃 `T − A` 秒。单客户端在第 0 秒到达。
 - 当客户端数 `N > 5` 时，将编号 `i` 的嵌入输入映射为 `4 × i / (N − 1)`。环境、动作掩码和串行策略的 `pre_r` 使用真实编号。
 - 位置嵌入索引为 `round(89 × t / (T − 1))`，单步任务取 0。检查点按原有尺寸加载。目标回报初值沿用训练设置，`gamma=1` 时每次扣减已结算的归一化奖励乘以 `90 / T`。
-- 客户端按请求完成时间统计最近两个 1 秒窗口的延迟和 QoS。调度后仍在处理的请求到实际完成时才进入观测。串行和联合策略在基站评估中分别为客户端和基站设置随机数流。
+- 客户端按请求完成时间统计最近两个 1 秒窗口的延迟和 QoS。调度后仍在处理的请求到实际完成时才进入观测。使用 `--no-eval-greedy` 进行基站策略评估时，客户端和基站分别使用独立的采样随机数流。
 - 多基站共享一个请求队列，每站控制一块 GPU，共用基站观测编码器和动作头。训练时只有一站时，所有评估基站共享这一身份。训练时有多站时，评估站点按顺序沿用训练身份，超过训练数量时在训练身份区间内线性插值。
 
 单次评估直接写入指定的 `--result-dir`。批量评估按 `clients_<N>_horizon_<T>/seed_<seed>/` 保存结果。基站数偏离训练基准时，场景目录名包含 `_bs_<B>`，例如 `clients_5_bs_2_horizon_90`。
@@ -408,6 +409,7 @@ python AR_MALLM/run_plm.py --bs-agent --joint --adapt --test --plm-type gpt2 --p
 | `--scale` | `1000` | 训练回报缩放系数 |
 | `--target-return-scale` | `1.0` | 测试初始目标回报相对数据集最大 RTG 的倍数 |
 | `--penalty` | 场景配置值（默认场景为 `0.5`） | 覆盖公平性标准差惩罚系数 |
+| `--eval-greedy` | 开启 | 训练期评估和测试均选取得分最高的可用动作 |
 | `--eval-bs` | 训练基站数（启发式为 1） | 冻结评估时变化的基站数量列表 |
 | `--use-pre-r` | `1` | 串行模式是否输入 `pre_r`；联合模式始终关闭 |
 | `--num-epochs` | `80` | 训练轮数 |
